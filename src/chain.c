@@ -333,11 +333,36 @@ void ch_seed(const unsigned char parent[32], const unsigned char (*commits)[32],
 	free(s);
 }
 
-double ch_retarget(double d, int ncontrib, int npassed) {
+double ch_retarget(double d, int ncontrib, int npassed, int rule) {
 	if (ncontrib <= 0) return d;
-	if (2 * npassed > ncontrib) d *= 1.25;
-	else if (2 * npassed < ncontrib) d *= 0.8;
+	double up = rule >= 2 ? 1.05 : 1.25, down = rule >= 2 ? 0.7 : 0.8;
+	if (2 * npassed > ncontrib) d *= up;
+	else if (2 * npassed < ncontrib) d *= down;
 	return d < 1e-6 ? 1e-6 : d;
+}
+
+/* The difficulty rule a block is held to (ch_retarget). Rule 1 settled where half the jobs
+ * were refused; rule 2 where about nine in ten pass. A chain listed here switches at its
+ * height, so every block before it still checks out; any other chain is on rule 2 from
+ * block 1. The first chain, sealed under rule 1 to block 63, switches at block 64. */
+static struct { unsigned char genesis[32]; uint64_t at; } switches[8];
+static int nswitch = -1;
+static void switches_load(void) {
+	if (nswitch >= 0) return;
+	nswitch = 0;
+	if (!unhex("a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9", switches[0].genesis)) { switches[0].at = 64; nswitch = 1; }
+}
+void ch_rule_switch(const unsigned char genesis[32], uint64_t at) {
+	switches_load();
+	int i = 0;
+	while (i < nswitch && memcmp(switches[i].genesis, genesis, 32)) i++;
+	if (i == nswitch) { if (nswitch == (int)(sizeof switches / sizeof *switches)) return; nswitch++; }
+	memcpy(switches[i].genesis, genesis, 32); switches[i].at = at;
+}
+int ch_rule(const unsigned char genesis[32], uint64_t height) {
+	switches_load();
+	for (int i = 0; i < nswitch; i++) if (!memcmp(switches[i].genesis, genesis, 32)) return height >= switches[i].at ? 2 : 1;
+	return 2;
 }
 
 int64_t ch_window(int64_t ntok, int shards, int stripe, int s, uint64_t r, int T) {
@@ -480,6 +505,7 @@ static uint64_t kind_before(const ch_params *cp, uint64_t b) {
 }
 /* the difficulty block h+1 must meet: retargeted from the last block of its kind, or the config's */
 static int next_difficulty(const char *dir, const ch_config *c, uint64_t h, double *d) {
+	int rule = ch_rule(c->genesis, h + 1);
 	h = kind_before(&c->p, h + 1);
 	if (h == 0) { *d = c->p.difficulty; return 0; }
 	char path[PATHN];
@@ -487,7 +513,7 @@ static int next_difficulty(const char *dir, const ch_config *c, uint64_t h, doub
 	if (block_path(dir, h, path) || read_block(path, c->p.experts > 0, &b, &hd, &cs, &bu, &nb, NULL, hash)) return -1;
 	int passed = 0;
 	for (uint32_t i = 0; i < hd->ncontrib; i++) passed += cs[i].state != CH_REJECTED;
-	*d = ch_retarget(hd->difficulty, (int)hd->ncontrib, passed);
+	*d = ch_retarget(hd->difficulty, (int)hd->ncontrib, passed, rule);
 	free(b);
 	return 0;
 }
@@ -1106,7 +1132,7 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	char hx[65];
 	sha256_hex(bhash, hx);
 	fprintf(stderr, "seal: block %llu %.16s, %u of %d merged, loss %.4f -> %.4f, next difficulty %.5f%s\n",
-	        (unsigned long long)bh.height, hx, bh.nmerged, k, pl, nl, ch_retarget(diff, k, passed),
+	        (unsigned long long)bh.height, hx, bh.nmerged, k, pl, nl, ch_retarget(diff, k, passed, ch_rule(c.genesis, bh.height + 1)),
 	        c.p.trunk > 0 ? trunk_round(&c.p, bh.height) ? " for trunk rounds" : " for expert rounds" : "");
 	rc = 0;
 out:

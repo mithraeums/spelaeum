@@ -16,7 +16,11 @@
 #include "train.h"
 #include "bpe.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,7 +132,7 @@ int main(void) {
 	char S3[300];
 	snprintf(S3, sizeof S3, "build/test_net-%ld-c3", pid);
 	ck(ch_init(S3, model_path, opt_path, text_path, &p) == 0, "checks: a third chain");
-	net_checks cx = { 1, 0, 30 };
+	net_checks cx = { 1, 0, 30, 0 };
 	int rq3[2];
 	if (pipe(rq3) != 0) return 1;
 	fflush(stdout);
@@ -146,6 +150,18 @@ int main(void) {
 	ck(s4 > 0 && read(rq4[0], &rb, 1) == 1, "a coordinator short of disk listens");
 	char url4[64];
 	snprintf(url4, sizeof url4, "http://127.0.0.1:%d", port + 4);
+	/* a fifth, on its own chain, taking one delta an address a round (--per-address 1) */
+	char S5[300];
+	snprintf(S5, sizeof S5, "build/test_net-%ld-c5", pid);
+	ck(ch_init(S5, model_path, opt_path, text_path, &p) == 0, "per-address: a fifth chain");
+	net_checks cx5 = { 0, 0, 0, 1 };
+	int rq5[2];
+	if (pipe(rq5) != 0) return 1;
+	fflush(stdout);
+	pid_t s5 = fork();
+	if (s5 == 0) { close(rq5[0]); _exit(net_serve_checked(S5, NULL, port + 5, 3600, NULL, NULL, &cx5, rq5[1]) ? 1 : 0); }
+	close(rq5[1]);
+	ck(s5 > 0 && read(rq5[0], &rb, 1) == 1, "per-address: its coordinator listens");
 
 	net_tip t;
 	ck(net_sync(url, NULL, M, &t, 1) == 0 && t.height == 0 && t.round == 8 && t.seal > t.now - 1, "a trainer fetches the chain into an empty place and replays it");
@@ -266,6 +282,55 @@ int main(void) {
 		ck(system(cmd) == 0 && net_sync(url, NULL, M, &t, 1) != 0, "a copy holding a block the coordinator lacks is refused, not papered over");
 	}
 
+	{	/* one address, one delta a round; behind the proxy the address is its X-Forwarded-For */
+		char M5[300], u5[64], d1[65], d2[65], f1[700], f2[700], args[1300];
+		snprintf(M5, sizeof M5, "build/test_net-%ld-t5", pid);
+		snprintf(u5, sizeof u5, "http://127.0.0.1:%d", port + 5);
+		net_tip t5;
+		ck(net_sync(u5, NULL, M5, &t5, 1) == 0, "per-address: a copy of the capped coordinator's chain");
+		ck(ch_train(M5, "pa", KEY("pa"), d1) == 0 && ch_train(M5, "pb", KEY("pb"), d2) == 0, "per-address: two jobs from two keys");
+		snprintf(f1, sizeof f1, "%s/pending/%s.dlt", M5, d1); snprintf(f2, sizeof f2, "%s/pending/%s.dlt", M5, d2);
+		const char *hd = "-H 'Expect:' -H 'Content-Type: application/octet-stream'";
+		snprintf(args, sizeof args, "%s -H 'X-Forwarded-For: 198.51.100.7' --data-binary @%s %s/submit", hd, f1, u5);
+		ck(http(args) == 200, "per-address: an address's first delta of the round is taken");
+		snprintf(args, sizeof args, "%s -H 'X-Forwarded-For: 198.51.100.7' --data-binary @%s %s/submit", hd, f2, u5);
+		ck(http(args) == 429, "per-address: its second, from another key, is refused (429)");
+		snprintf(args, sizeof args, "%s -H 'X-Forwarded-For: 198.51.100.7, 203.0.113.9' --data-binary @%s %s/submit", hd, f2, u5);
+		ck(http(args) == 200, "per-address: from another address (the last one the proxy added) it is taken");
+		char ap[400];
+		snprintf(ap, sizeof ap, "%s/pending/.addr", S5);
+		size_t al = 0; char *ab = NULL;
+		FILE *af = fopen(ap, "rb");
+		if (af) { ab = calloc(1, 4096); al = fread(ab, 1, 4095, af); fclose(af); }
+		int lines = 0;
+		for (size_t i = 0; ab && i < al; i++) lines += ab[i] == '\n';
+		ck(ab && lines == 2 && !strstr(ab, "198.51") && !strstr(ab, "203.0"), "per-address: only hashes of the addresses are kept");
+		free(ab);
+		kill(s5, SIGTERM);
+		waitpid(s5, NULL, 0);
+	}
+	{	/* a client sending its headers a byte at a time is dropped after NET_HEAD_S seconds */
+		signal(SIGPIPE, SIG_IGN);
+		int sk = socket(AF_INET, SOCK_STREAM, 0);
+		struct sockaddr_in sa;
+		memset(&sa, 0, sizeof sa);
+		sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);
+		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+		int closed = 0;
+		time_t t0 = time(NULL), t1 = t0;
+		if (sk >= 0 && connect(sk, (struct sockaddr *)&sa, sizeof sa) == 0 && write(sk, "GET /tip HTTP/1.1\r\n", 19) == 19) {
+			while (!closed && time(NULL) - t0 < NET_HEAD_S + 8) {
+				if (write(sk, "X", 1) != 1) { closed = 1; break; }
+				struct pollfd pf = { sk, POLLIN, 0 };
+				if (poll(&pf, 1, 2000) > 0) { char c; if (read(sk, &c, 1) <= 0) closed = 1; }
+			}
+			t1 = time(NULL);
+		}
+		if (sk >= 0) close(sk);
+		char msg[160];
+		snprintf(msg, sizeof msg, "a header sent a byte every 2 s is dropped, after %ld s (limit %d)", (long)(t1 - t0), NET_HEAD_S);
+		ck(closed && t1 - t0 >= NET_HEAD_S - 1 && t1 - t0 <= NET_HEAD_S + 3, msg);
+	}
 	kill(srv, SIGTERM);
 	waitpid(srv, NULL, 0);
 	remove(hook);

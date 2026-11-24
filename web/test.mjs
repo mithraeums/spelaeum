@@ -123,5 +123,29 @@ ck(/0 deltas taken from trainers' checks/.test(sealed) && !/barred/.test(sealed)
 	}
 	ck(same === n, `a window past 2^31 tokens lands where the terminal's does (${same}/${n})`);
 }
+// a GPU that fails a job (seen on a Windows laptop: "While finishing [CommandEncoder]"): the same
+// job trains on the CPU at once, the GPU stays off for the session, the round is not lost
+{
+	const t = new Trainer({ url: 'http://127.0.0.1:1', module: null, name: 'g', seed: newSeed() });
+	const evs = [], tries = [];
+	t.on = (e, d) => evs.push([e, d]);
+	t.gpu = { name: 'test gpu', failed: null };
+	t.sync = async () => ({ height: 7 });
+	t.spel = async (...a) => {
+		if (a[0] !== 'train') return '';
+		t.onGpu = !t.gpu.failed; tries.push(t.onGpu);
+		if (t.onGpu) throw new Error('spel train failed (1): - While finishing [CommandEncoder (unlabeled)].');
+		t.fs.write(`pending/${'ab'.repeat(32)}.dlt`, new Uint8Array(4));
+		return 'ab'.repeat(32);
+	};
+	const real = globalThis.fetch;
+	globalThis.fetch = async () => new Response('ok\n', { status: 200 });
+	try { await t.trainOnce(); } catch (e) { evs.push(['threw', String(e.message)]); }
+	globalThis.fetch = real;
+	ck(tries.length === 2 && tries[0] && !tries[1] && evs.some(([e]) => e === 'sent') && !evs.some(([e]) => e === 'threw'),
+	   'a job the GPU fails trains again on the CPU in the same round, and is sent');
+	ck(t.gpu.failed && evs.some(([e, d]) => e === 'device' && d.name === null) && evs.some(([e, d]) => e === 'log' && /GPU failed this job/.test(d)),
+	   'the GPU stays off for the session, and the page is told why');
+}
 console.log(fails ? `test_web: ${fails} FAILED` : 'test_web: all passed');
 process.exit(fails ? 1 : 0);

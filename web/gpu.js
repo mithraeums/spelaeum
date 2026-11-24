@@ -289,7 +289,35 @@ var<workgroup> Bs: array<vec4<f32>, 512>;
 	if (gm < M) { for (var u = 0u; u < 4u; u = u + 1u) { if (gn + u < N) { let o = oc + gm * ldc + gn + u;
 		if (add != 0u) { C[o] = C[o] + c${r}${j}[u]; } else { C[o] = c${r}${j}[u]; } } } } }`).join('\n\t')).join('\n\t')}
 }`;
-const GK_GEMM = 0, SLOTS = 2048, SLOT = 256, GEMM_BIG = K.length;
+const GK_GEMM = 0, SLOTS = 2048, SLOT = 256, GEMM_BIG = K.length, SRC = [...K, GEMM128];
+
+/* a kernel with its operand i bound as operand same[i]: one buffer passed as two operands (an
+   in-place step, two tensors of one allocation) is bound once, under the first one's name, as
+   WebGPU refuses one buffer on two writable bindings of a dispatch. A buffer with an f32
+   operand is bound as f32, and an i32 operand in it (ids) is read through a bitcast; null
+   when that i32 operand is not only read by index */
+const DECL = /@group\(0\) @binding\((\d+)\) var<storage, read_write> (\w+): array<(\w+)>;\n?/g;
+export function aliased(src, same) {
+	const decl = [...src.matchAll(DECL)];
+	const kind = decl.map((d, i) => decl.some((e, j) => same[j] === same[i] && e[3] === 'f32') ? 'f32' : d[3]);
+	let body = src.replace(DECL, ''), out = '', b = 1;
+	for (let i = 0; i < decl.length; i++) {
+		const [, , name, type] = decl[i], to = decl[same[i]][2], re = new RegExp(`(?<![\\w.])${name}(?!\\w)`, 'g');
+		if (same[i] === i) out += `@group(0) @binding(${b++}) var<storage, read_write> ${name}: array<${kind[i]}>;\n`;
+		if (type === kind[i]) { if (to !== name) body = body.replace(re, to); continue; }
+		let o = '', at = 0;
+		for (const m of body.matchAll(re)) {   /* name[e] -> bitcast<type>(to[e]), brackets matched */
+			let e = m.index + name.length, d = 0;
+			if (body[e] !== '[') return null;
+			do { d += body[e] === '[' ? 1 : body[e] === ']' ? -1 : 0; e++; } while (d && e < body.length);
+			if (m.index < at) continue;
+			o += body.slice(at, m.index) + `bitcast<${type}>(${to}${body.slice(m.index + name.length, e)})`;
+			at = e;
+		}
+		body = o + body.slice(at);
+	}
+	return out + body;
+}
 
 // the device once a page (or test), its 18 pipelines compiled (gpu.h's 17, the big gemm); null when there is none
 export async function openGpu() {
@@ -301,12 +329,12 @@ export async function openGpu() {
 		maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize, maxBufferSize: lim.maxBufferSize,
 		maxStorageBuffersPerShaderStage: Math.min(8, lim.maxStorageBuffersPerShaderStage) } });
 	const g = { dev, name: (ad.info && (ad.info.description || ad.info.vendor)) || 'WebGPU', failed: null,
-		pipes: [], bufs: new Map(), next: 1, enc: null, pass: null, slot: 0,
+		pipes: [], vars: new Map(), bufs: new Map(), next: 1, enc: null, pass: null, slot: 0,
 		ring: dev.createBuffer({ size: SLOTS * SLOT, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) };
 	dev.addEventListener('uncapturederror', (e) => { g.failed = g.failed || String(e.error && e.error.message || e.error); });
 	dev.lost.then((i) => { g.failed = g.failed || 'device lost: ' + i.message; });
 	dev.pushErrorScope('validation');
-	for (const src of [...K, GEMM128]) g.pipes.push(dev.createComputePipeline({ layout: 'auto', compute: { module: dev.createShaderModule({ code: HEAD + src }), entryPoint: 'main' } }));
+	for (const src of SRC) g.pipes.push(dev.createComputePipeline({ layout: 'auto', compute: { module: dev.createShaderModule({ code: HEAD + src }), entryPoint: 'main' } }));
 	const bad = await dev.popErrorScope();
 	if (bad) { console.error('spel: the WebGPU kernels did not build: ' + bad.message); dev.destroy(); return null; }
 	return g;
@@ -365,13 +393,14 @@ export function gpuImports(g, mem) {
 		}),
 		launch(k, gx, gy, gz, n, ap) {
 			if (!g || g.failed || k < 0 || k >= K.length) return fail('launch');
-			const a = new Uint32Array(mem().buffer, ap, 4 * n), words = new Uint32Array(SLOT / 4), ents = [];
+			const a = new Uint32Array(mem().buffer, ap, 4 * n), words = new Uint32Array(SLOT / 4), ents = [], hs = [], same = [];
 			for (let i = 0; i < n; i++) {
 				const t = a[4 * i];
 				if (t === 0) {
-					const b = g.bufs.get(a[4 * i + 1]);
+					const h = a[4 * i + 1], b = g.bufs.get(h), j = hs.indexOf(h);
 					if (!b) return fail('launch: no buffer');
-					ents.push({ binding: ents.length + 1, resource: { buffer: b } });
+					same.push(j < 0 ? hs.length : j); hs.push(h);
+					if (j < 0) ents.push({ binding: ents.length + 1, resource: { buffer: b } });
 				}
 				words[i] = t === 0 ? a[4 * i + 2] : a[4 * i + 1];
 			}
@@ -388,13 +417,24 @@ export function gpuImports(g, mem) {
 				else { dx = Math.min(groups, 65535); dy = Math.ceil(groups / dx); }
 				words[31] = groups;
 			}
+			let pipe = g.pipes[pk];
+			if (ents.length < hs.length) {   /* a buffer twice: the kernel built for that, once a pattern */
+				const key = pk + ':' + same.join(',');
+				pipe = g.vars.get(key);
+				if (!pipe) {
+					const src = aliased(SRC[pk], same);
+					if (!src) return fail('launch: an i32 operand that is not read by index');
+					pipe = g.dev.createComputePipeline({ layout: 'auto', compute: { module: g.dev.createShaderModule({ code: HEAD + src }), entryPoint: 'main' } });
+					g.vars.set(key, pipe);
+				}
+			}
 			if (g.slot === SLOTS) flush(g);
 			g.dev.queue.writeBuffer(g.ring, g.slot * SLOT, words);
 			ents.unshift({ binding: 0, resource: { buffer: g.ring, offset: g.slot * SLOT, size: 128 } });
 			g.slot++;
 			if (!g.enc) { g.enc = g.dev.createCommandEncoder(); g.pass = g.enc.beginComputePass(); }
-			g.pass.setPipeline(g.pipes[pk]);
-			g.pass.setBindGroup(0, g.dev.createBindGroup({ layout: g.pipes[pk].getBindGroupLayout(0), entries: ents }));
+			g.pass.setPipeline(pipe);
+			g.pass.setBindGroup(0, g.dev.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: ents }));
 			g.pass.dispatchWorkgroups(dx, dy, dz);
 			return 0;
 		},

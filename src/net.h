@@ -44,6 +44,9 @@
 #define NET_PORT 7717
 #define NET_CONNS 64         /* connections served at once; more get a 503 */
 #define NET_PENDING 512      /* deltas one round takes */
+#define NET_PER_ADDR 16      /* spel serve's default --per-address */
+#define NET_HEAD_S 10        /* seconds a request has to send its headers */
+#define NET_DEADLINE 900     /* seconds a whole request may take: a round; a slow client never holds a slot longer */
 #define NET_HEADS 256        /* head parts one /heads answer carries */
 #define NET_WHOLE 8          /* a copy this many blocks behind or less fetches them whole; further, heads and the model */
 
@@ -56,7 +59,9 @@ int net_serve(const char *dir, const char *bind_addr, int port, int round_s, con
 /* need: verdicts that must agree to stand for a delta's loss (0: the coordinator
  * works out every one, net_serve); spot: one in this many worked out anyway (0
  * never); window: seconds a closed round waits for its checks (0: NET_CHECK_WINDOW) */
-typedef struct { int need, spot, window; } net_checks;
+/* per_addr: deltas one address may send a round (0: no cap); behind a proxy on 127.0.0.1 the
+ * address is the X-Forwarded-For it adds, and only a hash of it is kept */
+typedef struct { int need, spot, window, per_addr; } net_checks;
 int net_serve_checked(const char *dir, const char *bind_addr, int port, int round_s, const char *files, const char *after,
                       const net_checks *cx, int ready_fd);
 

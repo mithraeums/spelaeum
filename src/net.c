@@ -52,7 +52,7 @@ static void mirror_block(char *out, size_t cap, uint64_t h) {
 
 /* what one server answers as: a coordinator, or a relay (upstream set) that serves
  * its own checked copy of the upstream chain and passes deltas on */
-typedef struct { const char *dir, *files, *after, *upstream; int round_s, need, spot, check_s; } srv;
+typedef struct { const char *dir, *files, *after, *upstream; int round_s, need, spot, check_s, per_addr; } srv;
 
 static int send_all(int fd, const void *b, size_t n) {
 	const char *p = b;
@@ -69,7 +69,7 @@ static int send_all(int fd, const void *b, size_t n) {
 static void answer(int fd, int code, const char *type, const void *body, size_t len) {
 	char h[256];
 	const char *msg = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-	                  code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : "Service Unavailable";
+	                  code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : "Service Unavailable";
 	int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\n"
 	                 "Access-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", code, msg, type, len);
 	if (send_all(fd, h, (size_t)k) == 0 && len) send_all(fd, body, len);
@@ -165,12 +165,56 @@ static int spool(int fd, const char *dir, const char *body, size_t have, long lo
 	return 0;
 }
 
-static void take_delta(int fd, const char *dir, const char *body, size_t have, long long len) {
+/* the deltas an address sent this round: pending/.addr, a line "TIP16 ADDR16" each, the
+ * address only as a hash; a new round's first note starts the file over */
+static int addr_file(const char *dir, char *path, char tip16[17]) {
+	uint64_t h; unsigned char hash[32];
+	char hx[65];
+	if (ch_tip(dir, &h, hash) || pj(path, dir, "pending/.addr")) return -1;
+	sha256_hex(hash, hx);
+	memcpy(tip16, hx, 16); tip16[16] = 0;
+	return 0;
+}
+static void addr_hash(const char *addr, char out[17]) {
+	unsigned char h[32]; char hx[65];
+	sha256_ctx c; sha256_init(&c);
+	sha256_add(&c, "spelaeum addr\n", 14); sha256_add(&c, addr, strlen(addr));
+	sha256_done(&c, h); sha256_hex(h, hx);
+	memcpy(out, hx, 16); out[16] = 0;
+}
+static int addr_count(const char *dir, const char *addr) {
+	char path[PATHN], tip[17], ah[17], line[64];
+	if (addr_file(dir, path, tip)) return 0;
+	addr_hash(addr, ah);
+	FILE *f = fopen(path, "r");
+	int n = 0;
+	while (f && fgets(line, sizeof line, f)) n += !strncmp(line, tip, 16) && line[16] == ' ' && !strncmp(line + 17, ah, 16);
+	if (f) fclose(f);
+	return n;
+}
+static void addr_note(const char *dir, const char *addr) {
+	char path[PATHN], tip[17], ah[17], line[64];
+	if (addr_file(dir, path, tip)) return;
+	addr_hash(addr, ah);
+	FILE *f = fopen(path, "r");
+	int stale = f && fgets(line, sizeof line, f) && strncmp(line, tip, 16);
+	if (f) fclose(f);
+	f = fopen(path, stale ? "w" : "a");
+	if (f) { fprintf(f, "%s %s\n", tip, ah); fclose(f); }
+}
+
+static void take_delta(int fd, const srv *v, const char *body, size_t have, long long len, const char *addr) {
+	const char *dir = v->dir;
 	char path[PATHN], hex[65], line[160];
 	if (count_pending(dir) >= NET_PENDING) { say(fd, 503, "this round is full\n"); return; }
+	if (v->per_addr > 0 && addr_count(dir, addr) >= v->per_addr) {
+		snprintf(line, sizeof line, "refused: this address sent %d deltas this round already; the next round takes more\n", v->per_addr);
+		say(fd, 429, line); return;
+	}
 	if (spool(fd, dir, body, have, len, path)) return;
 	const char *why = "unreadable";
 	if (ch_submit(dir, path, hex, &why) == 0) {
+		if (v->per_addr > 0) addr_note(dir, addr);
 		snprintf(line, sizeof line, "%s\n", hex);
 		say(fd, 200, line);
 		return;
@@ -375,11 +419,12 @@ static void take_verdict(int fd, const char *dir, const char *body, size_t have,
 	say(fd, 400, line);
 }
 
-static void handle(int fd, const srv *v, long long seal) {
+static void handle(int fd, const srv *v, long long seal, const char *peer) {
 	const char *dir = v->dir;
 	struct timeval tv = { 20, 0 };   /* a client that stops talking is dropped */
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	alarm(NET_HEAD_S);   /* and one that talks a byte at a time is dropped too: this process ends */
 	char h[HEADN + 1];
 	size_t n = 0;
 	char *end = NULL;
@@ -391,6 +436,7 @@ static void handle(int fd, const srv *v, long long seal) {
 		if ((end = strstr(h, "\r\n\r\n"))) break;
 	}
 	if (!end) { say(fd, 400, "headers too long\n"); return; }
+	alarm(NET_DEADLINE);
 	size_t body_at = (size_t)(end - h) + 4;
 	*end = 0;
 	char method[8], path[160];
@@ -398,8 +444,22 @@ static void handle(int fd, const srv *v, long long seal) {
 	char *q = strchr(path, '?');
 	if (q) *q = 0;
 	long long len = -1;
-	for (char *l = strstr(h, "\r\n"); l; l = strstr(l + 2, "\r\n"))
+	char addr[64];
+	snprintf(addr, sizeof addr, "%s", peer);
+	for (char *l = strstr(h, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
 		if (!strncasecmp(l + 2, "content-length:", 15)) len = atoll(l + 17);
+		/* behind the proxy on this machine the client is the last address it added; anyone else's header is ignored */
+		else if (!strcmp(peer, "127.0.0.1") && !strncasecmp(l + 2, "x-forwarded-for:", 16)) {
+			char *e = strstr(l + 2, "\r\n"), *s = l + 18;
+			size_t k = e ? (size_t)(e - s) : strlen(s);
+			char val[256];
+			snprintf(val, sizeof val, "%.*s", (int)(k < sizeof val - 1 ? k : sizeof val - 1), s);
+			char *last = strrchr(val, ','), *a = last ? last + 1 : val;
+			while (*a == ' ' || *a == '\t') a++;
+			size_t m = strcspn(a, " \t");
+			if (m && m < sizeof addr) snprintf(addr, sizeof addr, "%.*s", (int)m, a);
+		}
+	}
 
 	if (!strcmp(method, "OPTIONS")) { answer(fd, 204, "text/plain", "", 0); return; }
 	if (!strcmp(method, "POST")) {
@@ -409,7 +469,7 @@ static void handle(int fd, const srv *v, long long seal) {
 		if (!strcmp(path, "/verdict") && !v->upstream) { take_verdict(fd, dir, h + body_at, n - body_at, len); return; }
 		if (v->upstream) pass_delta(fd, v, path + 1, h + body_at, n - body_at, len);
 		else if (closed) say(fd, 503, "the round is closed while its deltas are checked: the next one opens with the block\n");
-		else take_delta(fd, dir, h + body_at, n - body_at, len);
+		else take_delta(fd, v, h + body_at, n - body_at, len, addr);
 		return;
 	}
 	if (strcmp(method, "GET")) { say(fd, 405, "GET and POST only\n"); return; }
@@ -515,17 +575,21 @@ static int listen_on(const char *bind_addr, int port) {
 }
 /* one connection, in its own process */
 static void serve_one(int ls, int *live, const srv *v, long long seal) {
-	int fd = accept(ls, NULL, NULL);
+	struct sockaddr_in pa;
+	socklen_t pl = sizeof pa;
+	int fd = accept(ls, (struct sockaddr *)&pa, &pl);
 	if (fd < 0) return;
 	if (*live >= NET_CONNS) { say(fd, 503, "busy\n"); close(fd); return; }
+	char peer[INET_ADDRSTRLEN] = "?";
+	if (pa.sin_family == AF_INET) inet_ntop(AF_INET, &pa.sin_addr, peer, sizeof peer);
 	pid_t pid = fork();
-	if (pid == 0) { close(ls); handle(fd, v, seal); shutdown(fd, SHUT_WR); close(fd); _exit(0); }
+	if (pid == 0) { close(ls); handle(fd, v, seal, peer); shutdown(fd, SHUT_WR); close(fd); _exit(0); }
 	if (pid > 0) (*live)++;
 	close(fd);
 }
 
 int net_serve(const char *dir, const char *bind_addr, int port, int round_s, const char *files, const char *after, int ready_fd) {
-	net_checks none = { 0, 0, 0 };
+	net_checks none = { 0, 0, 0, 0 };
 	return net_serve_checked(dir, bind_addr, port, round_s, files, after, &none, ready_fd);
 }
 
@@ -538,7 +602,7 @@ int net_serve_checked(const char *dir, const char *bind_addr, int port, int roun
 	if (after && access(after, X_OK) != 0) { fprintf(stderr, "serve: --after %s is not a program this can run\n", after); return -1; }
 	int ls = listen_on(bind_addr, port);
 	if (ls < 0) return -1;
-	srv v = { dir, files, after, NULL, round_s, cx->need, cx->spot, cx->window > 0 ? cx->window : NET_CHECK_WINDOW };
+	srv v = { dir, files, after, NULL, round_s, cx->need, cx->spot, cx->window > 0 ? cx->window : NET_CHECK_WINDOW, cx->per_addr };
 	char rp[PATHN];
 	if (pj(rp, dir, "round")) { close(ls); return -1; }
 	if (access(rp, F_OK) == 0) remove(rp);   /* a round left closed by a coordinator that stopped: reopen it */
@@ -605,7 +669,7 @@ int net_relay(const char *url, const char *dir, const char *bind_addr, int port,
 	if (ls < 0) return -1;
 	fprintf(stderr, "relay: %s on %s:%d for %s, checked every %d s\n", dir, bind_addr ? bind_addr : "127.0.0.1", port, url, NET_RELAY_POLL);
 	if (ready_fd >= 0) { if (write(ready_fd, "r", 1) != 1) perror("relay: ready"); }
-	srv v = { dir, NULL, NULL, url, 0, 0, 0, 0 };
+	srv v = { dir, NULL, NULL, url, 0, 0, 0, 0, 0 };
 	int live = 0;
 	pid_t sync = 0;
 	long long next = (long long)time(NULL) + NET_RELAY_POLL;
@@ -646,8 +710,9 @@ static int fetch(const char *url, const char *remote, const char *dir, const cha
 	snprintf(part, sizeof part, "%s.part", dest);
 	join_url(u, sizeof u, url, remote);
 	/* -L: a mirror on Hugging Face answers a file with a redirect to its CDN */
-	char *argv[] = { "curl", "-f", "-L", "-sS", "--retry", "2", "--connect-timeout", "20", "-o", part, u, NULL };
-	char *argq[] = { "curl", "-f", "-L", "-s", "--connect-timeout", "20", "-o", part, u, NULL };
+	/* a download under 1 KB/s for a minute is given up on, not waited out */
+	char *argv[] = { "curl", "-f", "-L", "-sS", "--retry", "2", "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60", "-o", part, u, NULL };
+	char *argq[] = { "curl", "-f", "-L", "-s", "--connect-timeout", "20", "--speed-limit", "1024", "--speed-time", "60", "-o", part, u, NULL };
 	if (run(quiet ? argq : argv) != 0) { remove(part); return -1; }
 	return rename(part, dest);
 }

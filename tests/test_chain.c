@@ -244,9 +244,18 @@ int main(void) {
 		ck(!memcmp(s1, s2, 32), "the seed does not depend on commit order");
 		ck(memcmp(s1, s3, 32) != 0, "every commit moves the seed");
 	}
-	ck(ch_retarget(1.0, 4, 3) == 1.25 && ch_retarget(1.0, 4, 1) == 0.8 && ch_retarget(1.0, 4, 2) == 1.0 &&
-	   ch_retarget(1.0, 0, 0) == 1.0, "difficulty: up past half passing, down under, flat at half or empty");
-	ck(ch_retarget(1e-6, 4, 0) == 1e-6, "difficulty has a floor");
+	ck(ch_retarget(1.0, 4, 3, 1) == 1.25 && ch_retarget(1.0, 4, 1, 1) == 0.8 && ch_retarget(1.0, 4, 2, 1) == 1.0 &&
+	   ch_retarget(1.0, 0, 0, 1) == 1.0, "difficulty, rule 1: up a quarter past half passing, down a fifth under, flat at half or empty");
+	ck(ch_retarget(1.0, 4, 3, 2) == 1.05 && ch_retarget(1.0, 4, 1, 2) == 0.7 && ch_retarget(1.0, 4, 2, 2) == 1.0 &&
+	   ch_retarget(1.0, 0, 0, 2) == 1.0, "difficulty, rule 2: up 5%, down 30%, flat at half or empty");
+	ck(ch_retarget(1e-6, 4, 0, 1) == 1e-6 && ch_retarget(1e-6, 4, 0, 2) == 1e-6, "difficulty has a floor");
+	{
+		unsigned char first[32], other[32] = { 1 };
+		for (int i = 0; i < 32; i++) { unsigned v; sscanf(&"a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9"[2 * i], "%2x", &v); first[i] = (unsigned char)v; }
+		ck(ch_rule(first, 1) == 1 && ch_rule(first, 63) == 1 && ch_rule(first, 64) == 2 && ch_rule(first, 1000) == 2,
+		   "the first chain: rule 1 to block 63, rule 2 from block 64");
+		ck(ch_rule(other, 1) == 2, "any other chain: rule 2 from block 1");
+	}
 	{
 		const char *g; double nx;
 		ck(ch_grade(0, &g, &nx) == 0 && !g && nx == 1e15, "grade: no work, none yet, Corax at 1e15");
@@ -302,6 +311,9 @@ int main(void) {
 		free(cf);
 	}
 	ck(ch_init(DIRP, model_path, opt_path, text_path, &p) != 0, "init refuses a directory that is a chain already");
+	ch_config tcfg;   /* this chain switches difficulty rules at block 4, as the first one does at 64 */
+	ck(ch_load_config(DIRP, &tcfg) == 0, "the chain's config reads back");
+	ch_rule_switch(tcfg.genesis, 4);
 	uint64_t h; unsigned char g[32], tip[32];
 	ck(ch_tip(DIRP, &h, g) == 0 && h == 0, "the tip starts at genesis");
 	ck(ch_verify(DIRP, 1) == 0, "genesis verifies");
@@ -341,7 +353,8 @@ int main(void) {
 	ck(mallory >= 0 && cs[mallory].state == CH_REJECTED && cs[mallory].loss > bh.parent_loss, "mallory's noise is recorded and refused");
 	ck(count_suffix("pending", ".stale") == 1, "a delta on an old block is set aside as stale");
 	ck(count_suffix("pending", ".bad") == 3, "a wrong shard, a wrong name and a delta signed by another key are set aside as bad");
-	ck(bh.difficulty == ch_retarget(p.difficulty, 2, 2), "block 2's difficulty retargets from block 1");
+	ck(bh.difficulty == ch_retarget(p.difficulty, 2, 2, 1) && bh.difficulty != ch_retarget(p.difficulty, 2, 2, 2),
+	   "block 2's difficulty retargets from block 1 under rule 1, before the switch");
 	ck(ch_verify(DIRP, 1) == 0, "two blocks replay with every loss reproduced");
 
 	/* the optimizer each trainer carries: genesis's for a first job, its own after */
@@ -354,6 +367,10 @@ int main(void) {
 		ck(tm && !tr_load_opt(tm, op, NULL) && *tr_step(tm) == 7 + 2 * p.steps, "her next job starts from her own");
 		tr_free(tm);
 		ck(ch_verify(DIRP, 1) == 0, "three blocks replay");
+		ch_rule_switch(tcfg.genesis, 2);
+		ck(ch_verify(DIRP, 0) != 0, "rules: held to rule 2 from block 2, block 2 (sealed under rule 1) is refused");
+		ch_rule_switch(tcfg.genesis, 4);
+		ck(ch_verify(DIRP, 0) == 0, "rules: with the switch at block 4, they verify again");
 	}
 
 	/* a job trained a sequence a pass (SPEL_MICRO, a phone's tab): the same job on a copy,
@@ -488,12 +505,23 @@ int main(void) {
 		ck(ch_train(cp, "erin", KEY("erin"), c4) == 0, "a joined copy trains");
 		snprintf(src, sizeof src, "%s/pending/%s.dlt", cp, c4); snprintf(dst, sizeof dst, "%s/pending/%s.dlt", DIRP, c4);
 		ck(rename(src, dst) == 0 && ch_seal(DIRP) == 0 && ch_tip(DIRP, &h, tip) == 0 && h == 4, "its delta seals block 4 on the owner's");
+		{	/* the switch: block 4 is held to rule 2, every block before it to rule 1, and a replay checks both */
+			ch_bhead b3, b4; ch_contrib c3[8], c4s[8];
+			int n3 = 0;
+			ck(read_head(3, &b3, c3, 8) == 0 && read_head(4, &b4, c4s, 8) == 0, "rules: blocks 3 and 4 read");
+			for (uint32_t i = 0; i < b3.ncontrib; i++) n3 += c3[i].state != CH_REJECTED;
+			ck(b4.difficulty == ch_retarget(b3.difficulty, (int)b3.ncontrib, n3, 2) && b4.difficulty != ch_retarget(b3.difficulty, (int)b3.ncontrib, n3, 1),
+			   "rules: block 4, at the switch, meets rule 2's retarget of block 3");
+		}
 		snprintf(dst, sizeof dst, "%s/blocks/000004.blk", cp);
 		flip("blocks/000004.blk", -5);   /* a float changed on the way: its body hash no longer holds */
 		{ size_t bl4; unsigned char *b4 = slurp("blocks/000004.blk", &bl4); FILE *f = b4 ? fopen(dst, "wb") : NULL; if (f) { fwrite(b4, 1, bl4, f); fclose(f); } free(b4); }
 		flip("blocks/000004.blk", -5);
 		ck(ch_advance(cp) != 0 && ch_tip(cp, &ch_, ct) == 0 && ch_ == 3, "a block 4 with a changed float is refused, the copy stays at 3");
 		{ size_t bl4; unsigned char *b4 = slurp("blocks/000004.blk", &bl4); FILE *f = b4 ? fopen(dst, "wb") : NULL; if (f) { fwrite(b4, 1, bl4, f); fclose(f); } free(b4); }
+		ch_rule_switch(tcfg.genesis, 1000);
+		ck(ch_advance(cp) != 0 && ch_tip(cp, &ch_, ct) == 0 && ch_ == 3, "rules: a copy holding block 4 to rule 1 refuses it (wrong difficulty)");
+		ch_rule_switch(tcfg.genesis, 4);
 		ck(ch_advance(cp) == 0 && ch_tip(cp, &ch_, ct) == 0 && ch_ == 4 && !memcmp(ct, tip, 32), "the real one: the copy advances to block 4");
 		{
 			char a[700], b[700];
@@ -907,7 +935,7 @@ int main(void) {
 		   "block 1 is an expert round");
 		int p1 = 0;
 		for (uint32_t i = 0; i < bh.ncontrib; i++) p1 += cs[i].state != CH_REJECTED;
-		double d3 = ch_retarget(bh.difficulty, (int)bh.ncontrib, p1);   /* what the next expert round must meet */
+		double d3 = ch_retarget(bh.difficulty, (int)bh.ncontrib, p1, 2);   /* what the next expert round must meet (a new chain: rule 2) */
 		{	/* ann's optimizer after her expert job: the trunk's moments are the genesis ones, not decayed
 			   by 30 steps she took no part in there, or her trunk job next would divide by nearly nothing */
 			char op[512]; at(op, "trainers/ann.opt");

@@ -22,8 +22,9 @@
 :root[data-theme="light"]{
   --ground:#ece7da; --wall:#e2dccd; --seam:#c9c2b0; --dim:#6b6558; --text:#2a2722; --bright:#0a0a09; --on-bright:#ece7da; color-scheme:light }
 *{box-sizing:border-box}
-html,body{height:100%}
-body{background:var(--ground);color:var(--text);font-family:var(--mono);font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;overflow:hidden}
+/* one screen: the document never moves (no rubber band on a phone, which dragged the nav) and a quick tap never zooms; pinch still does */
+html,body{height:100%;overscroll-behavior:none;touch-action:manipulation}
+body{background:var(--ground);color:var(--text);font-family:var(--mono);font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased;display:flex;flex-direction:column;overflow:hidden;position:fixed;inset:0;height:100dvh}
 .gut{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 a{color:inherit;text-underline-offset:3px}
 a:focus-visible,button:focus-visible{outline:2px solid var(--bright);outline-offset:2px}
@@ -37,7 +38,8 @@ nav .theme:hover{color:var(--bright);border-color:var(--bright)} nav .theme svg{
 .app{flex:1;min-height:0;overflow:hidden;position:relative}
 .track{display:flex;height:100%;transition:transform .46s cubic-bezier(.4,0,.2,1)}
 @media (prefers-reduced-motion: reduce){ .track{transition:none} }
-.panel{flex:0 0 100%;min-width:0;height:100%;overflow-y:auto}
+.panel{flex:0 0 100%;min-width:0;height:100%;overflow-y:auto;overscroll-behavior:contain}
+nav{touch-action:pan-x}   /* the bar only ever scrolls sideways */
 .in{max-width:980px;margin:0 auto;padding-block:28px 40px;display:flex;flex-direction:column;gap:22px}
 .label{font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:var(--dim);margin:0}
 h1{font-family:var(--display);font-weight:600;font-size:clamp(38px,7.2vw,64px);line-height:1.02;letter-spacing:-.01em;margin:0;text-wrap:balance}
@@ -74,6 +76,7 @@ p{margin:0;max-width:62ch}
 .blk{display:grid;grid-template-columns:56px 70px minmax(0,1fr) 70px;gap:12px;align-items:baseline;padding:10px 0 10px 20px;border-bottom:1px solid var(--seam);position:relative;font-variant-numeric:tabular-nums}
 .blk::before{content:"";position:absolute;left:-5px;top:16px;width:9px;height:9px;background:var(--ground);border:1px solid var(--bright)}
 .blk.trunk::before{background:var(--bright)}
+.blk.held .m,.blk.held .p{color:var(--dim)}
 .blk .h{color:var(--bright);font-weight:600} .blk .k{color:var(--dim);font-size:12px} .blk .p{text-align:right;color:var(--bright)} .blk .m{min-width:0}
 .legend{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:12px;color:var(--dim)}
 .legend i{display:inline-block;width:9px;height:9px;border:1px solid var(--bright);margin-right:8px} .legend i.f{background:var(--bright)}
@@ -128,12 +131,12 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
 .con-kv div{padding:10px 12px;border-right:1px solid var(--seam);min-width:0} .con-kv div:last-child{border-right:0}
 .con-kv dt{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
 .con-kv dd{margin:0;font:600 18px var(--mono);color:var(--bright);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.log{flex:1;min-height:140px;overflow-y:auto;background:var(--wall);border:1px solid var(--seam);padding:10px 12px;font-size:12.5px;line-height:1.55}
+.log{flex:1;min-height:140px;overflow-y:auto;overscroll-behavior:contain;background:var(--wall);border:1px solid var(--seam);padding:10px 12px;font-size:12.5px;line-height:1.55}
 .log div{overflow-wrap:anywhere} .log time{color:var(--dim);margin-right:10px} .log .k{color:var(--bright);display:inline-block;min-width:6ch}
 @media (max-width:680px){
   /* the nav in two rows, every item on screen: the name, github and the theme, then the panels */
-  nav{height:auto;min-height:var(--navh);flex-wrap:wrap;overflow-x:visible;gap:2px 14px;padding-block:8px;letter-spacing:.02em}
-  nav .name{order:0} nav a{order:1} nav .theme{order:2} nav::after{content:"";order:3;flex-basis:100%} nav button[data-go]{order:4}
+  nav{height:auto;min-height:var(--navh);flex-wrap:wrap;overflow-x:visible;gap:2px 12px;padding-block:8px;letter-spacing:.02em}
+  nav .name{order:0;padding-right:0} nav a{order:1} nav .theme{order:2} nav::after{content:"";order:3;flex-basis:100%} nav button[data-go]{order:4}
   /* the bar: what it is doing on its own line, the meter and the buttons under it */
   .bar .what{flex:1 1 calc(100% - 30px)} .bar .meter{flex:1 1 60px}
   /* a swipe turns the panels here; the arrows would sit on the text */
@@ -158,7 +161,8 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
   <span class="name">Spelaeum</span>
   <button type="button" data-go="0">cave</button><button type="button" data-go="1">train</button><button type="button" data-go="2">chain</button>
   <button type="button" data-go="3">how</button><button type="button" data-go="4">join</button><button type="button" data-go="5">credit</button><button type="button" data-go="6">open</button>
-  <a href="https://github.com/mithraeums/spelaeum">github</a>
+  <a href="https://mithraeum.studio" title="Mithraeum, the order Spelaeum belongs to">mithraeum</a>
+<a href="https://github.com/mithraeums/spelaeum">github</a>
   <button type="button" class="theme" id="theme" aria-label="theme: system" title="theme: system"></button>
 </nav>
 
@@ -216,7 +220,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
   <h2>The chain is the model.</h2>
   <p>Block 0 is a starting model. Every block after it is a change to the weights and the hash of the block before. Replay it from the bottom and you get the same model, bit for bit. The newest 64, as the coordinator has them:</p>
   <div class="shaft" id="shaft"></div>
-  <div class="legend"><span><i class="f"></i>a block with a delta merged</span><span><i></i>a block where nothing passed</span></div>
+  <div class="legend"><span><i class="f"></i>a block with a delta merged</span><span><i></i>held: nothing passed, the model unchanged</span></div>
 </div></section>
 
 <section class="panel" id="how"><div class="in gut">
@@ -277,7 +281,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
       <p class="note">The last 64 blocks, read from their heads. <code>spel credit</code> on any copy of the chain adds up all of it, and your grade above comes from this tab's own copy.</p>
     </div>
   </div>
-  <p class="note">Spelaeum is part of Mithraeum · GPL-3.0 · <a href="https://github.com/mithraeums/hako">hako engine</a></p>
+  <p class="note">Spelaeum is part of <a href="https://mithraeum.studio">Mithraeum</a> · GPL-3.0 · <a href="https://github.com/mithraeums/hako">hako engine</a></p>
 </div></section>
 
 <section class="panel" id="open"><div class="in gut">
@@ -347,7 +351,9 @@ document.addEventListener('keydown',function(e){
   if(e.key==='ArrowRight')go(cur+1);if(e.key==='ArrowLeft')go(cur-1)});
 var x0=null;track.addEventListener('touchstart',function(e){x0=e.touches[0].clientX},{passive:true});
 track.addEventListener('touchend',function(e){if(x0===null)return;var d=e.changedTouches[0].clientX-x0;x0=null;if(Math.abs(d)>70)go(cur+(d<0?1:-1))},{passive:true});
-function fromHash(){var i=names.indexOf(location.hash.slice(1));go(i<0?0:i)} window.addEventListener('hashchange',fromHash);fromHash();
+/* a #panel address makes the browser scroll the frame to that id on top of the track's slide, one panel off: keep the frame put */
+var frame=track.parentElement;function pin(){if(frame.scrollLeft||frame.scrollTop){frame.scrollLeft=0;frame.scrollTop=0}} frame.addEventListener('scroll',pin);
+function fromHash(){var i=names.indexOf(location.hash.slice(1));go(i<0?0:i);setTimeout(pin,0)} window.addEventListener('hashchange',fromHash);fromHash();
 
 // the live page: the chain as the coordinator has it (/tip and /status.json, every 20 s), and the
 // trainer in a worker (worker.js), its events drawn here and written to the console's log
@@ -388,18 +394,31 @@ function refresh(){
     .catch(function(){$('s-note').textContent='the coordinator is not answering; trying again in 20 s'});
 }
 function chain(st){
-  var top=st.blocks&&st.blocks[0];
-  $('s-h').textContent=st.height;$('s-n').textContent=st.pending;$('s-p').textContent=top?ppl(top.loss):'·';
-  $('s-note').textContent='Live: block '+st.height+(top?', perplexity '+ppl(top.loss)+' on the round\'s test text':', the starting model')+
+  var bl=st.blocks||[],top=bl[0];
+  /* each block measures on its round's own test text, so one block's loss jumps around: the
+     strip shows the last 8 blocks' mean, the trend; the rows keep each block's own */
+  var rec=bl.slice(0,8),avg=rec.length?rec.reduce(function(a,b){return a+b.loss},0)/rec.length:0;
+  $('s-h').textContent=st.height;$('s-n').textContent=st.pending;$('s-p').textContent=rec.length?ppl(avg):'·';
+  $('s-note').textContent='Live: block '+st.height+(rec.length?', perplexity '+ppl(avg)+' over the last '+rec.length+' rounds\' test text':', the starting model')+
     '. The next block must cut the loss by '+(+st.next.difficulty).toPrecision(3)+' nats per token.';
   var sh=$('shaft');sh.textContent='';
-  (st.blocks||[]).concat([{height:0,genesis:true}]).forEach(function(b){
-    var d=document.createElement('div'),merged=0,all=b.trainers?b.trainers.length:0;
+  function row(cls,cells){var d=document.createElement('div');d.className='blk'+cls;
+    cells.forEach(function(c){var x=document.createElement('span');x.className=c[0];x.textContent=c[1];d.appendChild(x)});sh.appendChild(d)}
+  function jobs(n){return n+(n===1?' job':' jobs')}
+  /* a block nothing passed in leaves the model as it was: it says so, and a run of them is one row */
+  var run=[];
+  function flush(){if(!run.length)return;var n=0;run.forEach(function(b){n+=b.trainers.length});
+    var a=run[0],z=run[run.length-1];
+    row(' held',[['h','#'+a.height],['k',a.kind],
+      ['m',(run.length>1?'held '+run.length+' rounds since #'+z.height+': ':'held: ')+'model unchanged, '+jobs(n)+' short of the bar'],['p',ppl(a.loss)]]);run=[]}
+  bl.forEach(function(b){
+    var merged=0,all=b.trainers?b.trainers.length:0;
     (b.trainers||[]).forEach(function(x){if(x.state==='merged')merged++});
-    d.className='blk'+(merged?' trunk':'');
-    [['h','#'+b.height],['k',b.genesis?'genesis':b.kind],['m',b.genesis?'the starting model':all?merged+' of '+all+' merged':'no deltas'],['p',b.genesis?'·':ppl(b.loss)]]
-      .forEach(function(c){var x=document.createElement('span');x.className=c[0];x.textContent=c[1];d.appendChild(x)});
-    sh.appendChild(d)});
+    if(!merged&&all){run.push(b);return}
+    flush();
+    row(merged?' trunk':'',[['h','#'+b.height],['k',b.kind],['m',all?merged+' of '+all+' merged':'no deltas'],['p',ppl(b.loss)]])});
+  flush();
+  row('',[['h','#0'],['k','genesis'],['m','the starting model'],['p','·']]);
   var by={},order=[];
   (st.blocks||[]).forEach(function(b){(b.trainers||[]).forEach(function(x){var e=by[x.key];if(!e){e=by[x.key]={name:x.name,p:0,m:0,r:0};order.push(x.key)}
     if(x.state==='refused')e.r++;else{e.p++;if(x.state==='merged')e.m++}})});
@@ -435,6 +454,8 @@ function onEvent(ev,d){
   else if(ev==='checked'){log('checked','a delta of this round, its loss signed with your key and taken')}
   else if(ev==='credit'){settle(d);ops=d.ops||0;nm=d.merged||0}
   else if(ev==='error'){log('error',d);say('trying again in 30 s: '+d)}
+  else if(ev==='log'){String(d).split('\n').forEach(function(l){   /* the trainer's notes worth seeing: a GPU's whole error, storage, waits */
+    if(/gpu|GPU|While |failed|could not|waiting for the mirror|kept in this browser|taking the heads|did not do/.test(l))log('note',l.trim())})}
   draw();
 }
 function toggle(){

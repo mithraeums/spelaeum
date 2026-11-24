@@ -135,8 +135,13 @@ int ch_units(const unsigned char parent[32], const unsigned char key[32], int la
 int64_t ch_window(int64_t ntok, int shards, int stripe, int s, uint64_t r, int T);
 /* The round's seed: sha256 of the parent and the commits, sorted. */
 void ch_seed(const unsigned char parent[32], const unsigned char (*commits)[32], int n, unsigned char out[32]);
-/* Difficulty for the block after one that had ncontrib deltas, npassed of them good. */
-double ch_retarget(double d, int ncontrib, int npassed);
+/* Difficulty for the block after one that had ncontrib deltas, npassed of them good: rule 1 up a
+ * quarter past half passing and down a fifth under, rule 2 up 5% and down 30% (ch_rule). */
+double ch_retarget(double d, int ncontrib, int npassed, int rule);
+/* the difficulty rule block `height` of the chain with this genesis is held to (1 or 2), and,
+ * for tests, a chain's switch from rule 1 to rule 2 at block `at` */
+int ch_rule(const unsigned char genesis[32], uint64_t height);
+void ch_rule_switch(const unsigned char genesis[32], uint64_t at);
 
 /* Train one job on the tip as key, labelled trainer; writes pending/<commit>.dlt, signed,
  * and its hex to commit_hex. */

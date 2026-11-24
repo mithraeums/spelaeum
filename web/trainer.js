@@ -46,6 +46,7 @@ export class Trainer {
 
 	async spel(...args) {
 		const gpu = args[0] === 'train' && await this.device() ? this.gpu : null;   // only a job trains
+		this.onGpu = !!gpu;
 		// on the CPU a job trains its batch a sequence a pass: the same gradient in under half the memory
 		const env = { HAKM_THREADS: '1', SPEL_EVERY: '1', ...(gpu ? {} : { SPEL_MICRO: '1' }) };
 		const r = await run(this.module, this.fs, args, env, gpu, (t) => this.on('stderr', t));
@@ -248,7 +249,16 @@ export class Trainer {
 	async trainOnce() {
 		const t = await this.sync();
 		this.on('job', { height: t.height });
-		const hex = await this.spel('train', '/c', this.name, this.seed);
+		let hex;
+		try { hex = await this.spel('train', '/c', this.name, this.seed); } catch (e) {
+			if (!this.onGpu) throw e;
+			/* a GPU that fails a job (a driver, a limit this one has) is left off for the session, and the
+			   same job trains on the CPU at once rather than the round being lost */
+			this.gpu.failed = this.gpu.failed || String(e.message || e);
+			this.on('log', `the GPU failed this job (${this.gpu.failed}); it trains on the CPU from here on\n`);
+			this.on('device', { name: null });
+			hex = await this.spel('train', '/c', this.name, this.seed);
+		}
 		const path = `pending/${hex}.dlt`, body = this.fs.read(path);
 		const r = await fetch(`${this.url}/submit`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
 		const said = (await r.text()).trim();

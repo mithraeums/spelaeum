@@ -59,6 +59,7 @@ static void usage(void) {
 		"                                            agree stand for a delta's loss (0, the default: work out all)\n"
 		"                         [--spot N (8)]     with --checks: work out one in N anyway, barring liars\n"
 		"                         [--check-window S (60)]  with --checks: seconds a closed round waits\n"
+		"                         [--per-address N (16)]  deltas one address may send a round, 0 for no cap\n"
 		"       spel relay  DIR --url URL [--port N (7717)] [--bind ADDR (127.0.0.1)]\n"
 		"                                        for a farm: keep DIR a checked copy of URL's chain and answer\n"
 		"                                        its devices as the coordinator would, deltas passed on\n"
@@ -155,7 +156,7 @@ int main(int argc, char **argv) {
 	const char *cmd = argv[1], *dir = argv[2], *model = NULL, *opt = NULL, *data = NULL, *trainer = NULL, *url = NULL, *bind_addr = NULL, *keyf = NULL;
 	const char *files = NULL, *after = NULL, *out = NULL;
 	long every = NET_WHOLE;
-	int need = 0, spot = 8, window = NET_CHECK_WINDOW;
+	int need = 0, spot = 8, window = NET_CHECK_WINDOW, per_addr = NET_PER_ADDR;
 	int first = 3;
 	if (!strcmp(cmd, "mirror")) { if (argc < 4) { usage(); return 2; } out = argv[3]; first = 4; }
 	ch_params p = { 64, 200, 8, 3e-4f, 32, 0.002, 4096, 0, 0 };
@@ -176,6 +177,7 @@ int main(int argc, char **argv) {
 		else if (OPT("--checks")) need = atoi(v);
 		else if (OPT("--spot")) spot = atoi(v);
 		else if (OPT("--check-window")) window = atoi(v);
+		else if (OPT("--per-address")) per_addr = atoi(v);
 		else if (OPT("--bind")) bind_addr = v;
 		else if (OPT("--port")) port = atoi(v);
 		else if (OPT("--round")) round_s = atoi(v);
@@ -252,7 +254,7 @@ int main(int argc, char **argv) {
 	}
 	if (!strcmp(cmd, "serve")) {
 		if (need < 0 || spot < 0 || window < 1) { usage(); return 2; }
-		net_checks cx = { need, spot, window };
+		net_checks cx = { need, spot, window, per_addr };
 		return net_serve_checked(dir, bind_addr, port, round_s, files, after, &cx, -1) ? 1 : 0;
 	}
 	if (!strcmp(cmd, "close")) { int r = ch_close(dir); if (r == 1) fprintf(stderr, "close: nothing pending\n"); return r < 0 ? 1 : 0; }

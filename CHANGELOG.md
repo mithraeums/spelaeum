@@ -2,6 +2,22 @@
 
 All notable changes to Spelaeum (`spel`).
 
+## [Unreleased]
+
+### changed
+- difficulty rule 2: up 5% when most of a round's jobs pass, down 30% when most fail, so it settles near nine in ten passing; the first chain switches at block 64, a new chain uses it from block 1
+- the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
+
+### added
+- `spel serve --per-address N` (16): deltas one address may send a round, the address kept only as a hash
+- a request has 10 seconds to send its headers and a round to finish; the trainer's curl gives up on a stalled download
+- a job the GPU fails trains on the CPU in the same round, and the console shows the GPU's whole error
+
+### fixed
+- GPU training in Chrome: a kernel given one buffer twice bound it to two writable bindings, which Chrome refuses; it is bound once now
+- the page on a phone: the nav no longer drags the page, a tap no longer zooms, a #panel link opens the right panel
+- links back to mithraeum.studio
+
 ## [v0.0.1] - 2026-11-20
 
 The first cut: one open model, trained by many machines in rounds, the chain is the model. Builds against the hako engine v0.0.7.
