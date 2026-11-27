@@ -113,8 +113,9 @@ static void forge(const unsigned char parent[32], const char *trainer, uint32_t 
 }
 
 /* a chain file in and out whole */
-static unsigned char *slurp(const char *name, size_t *len) {
-	char p[512]; at(p, name);
+static unsigned char *slurp_abs(const char *p, size_t *len);
+static unsigned char *slurp(const char *name, size_t *len) { char p[512]; at(p, name); return slurp_abs(p, len); }
+static unsigned char *slurp_abs(const char *p, size_t *len) {
 	FILE *f = fopen(p, "rb");
 	if (!f) return NULL;
 	fseek(f, 0, SEEK_END);
@@ -143,6 +144,23 @@ static void flip(const char *name, long off) {
 	fclose(f);
 }
 
+/* packed floats of nu units of one size, n floats in all, unpacked (malloc'd); NULL unless
+   the bytes are exactly that */
+static float *unpack_units(const unsigned char *p, size_t bytes, uint64_t n, int nu) {
+	size_t len = nu > 0 ? (size_t)n / (size_t)nu : 0;
+	if (!len || len * (size_t)nu != n || bytes != (size_t)nu * ch_q8_len(len)) return NULL;
+	float *d = malloc(n * 4 + 1);
+	for (int k = 0; d && k < nu; k++)
+		if (ch_q8_unpack((const signed char *)p + (size_t)k * ch_q8_len(len), len, d + (size_t)k * len)) { free(d); d = NULL; }
+	return d;
+}
+/* x through packing and back: the floats a block carries for x */
+static void q8_trip(float *x, size_t n) {
+	signed char *q = malloc(ch_q8_len(n) + 1);
+	if (q && ch_q8_pack(x, n, q) == 0) ch_q8_unpack(q, n, x);
+	free(q);
+}
+
 /* a pending delta on an expert chain: its units into un, its floats malloc'd */
 static float *read_pending(const char *hex, ch_dhead *h, uint32_t *un, int maxu, int *nu) {
 	char name[128];
@@ -153,11 +171,10 @@ static float *read_pending(const char *hex, ch_dhead *h, uint32_t *un, int maxu,
 	if (!b || len < sizeof *h + 4) { free(b); return NULL; }
 	memcpy(h, b, sizeof *h); memcpy(&n, b + sizeof *h, 4);
 	size_t at_ = sizeof *h + 4 + 4 * (size_t)n;
-	if ((int)n > maxu || len != at_ + h->n * 4 + CH_SIG) { free(b); return NULL; }
+	if ((int)n > maxu || !n || !(h->version & CH_Q8)) { free(b); return NULL; }
 	memcpy(un, b + sizeof *h + 4, 4 * (size_t)n);
 	*nu = (int)n;
-	float *d = malloc(h->n * 4 + 1);
-	memcpy(d, b + at_, h->n * 4);
+	float *d = unpack_units(b + at_, len - at_ - CH_SIG, h->n, (int)n);
 	free(b);
 	return d;
 }
@@ -176,7 +193,12 @@ static int tip_is(tr_model *tip, tr_model *par, const tdelta *ds, int nds) {
 		for (int i = 0; i < nds; i++)
 			for (int q = 0; q < ds[i].n; q++) if (ds[i].u[q] == u && k < 2) d[k++] = ds[i].d + (size_t)q * ex;
 		size_t off = tr_expert_off(par, (int)((u - 1) / c->experts), (int)((u - 1) % c->experts));
-		for (size_t j = 0; k && j < ex; j++) want[off + j] = pp[off + j] + (k == 1 ? d[0][j] : (d[0][j] + d[1][j]) / 2.0f);
+		if (!k) continue;
+		float *v = malloc(ex * 4);
+		for (size_t j = 0; j < ex; j++) v[j] = k == 1 ? d[0][j] : (0.0f + d[0][j] + d[1][j]) / 2.0f;
+		q8_trip(v, ex);   /* a unit one delta carries comes back as it was; a mean, as packing leaves it */
+		for (size_t j = 0; j < ex; j++) want[off + j] = pp[off + j] + v[j];
+		free(v);
 	}
 	int ok = tr_n_params(tip) == np && !memcmp(tr_params(tip), want, np * 4);
 	free(want);
@@ -203,6 +225,39 @@ static int read_head(uint64_t h, ch_bhead *out, ch_contrib *cs, int maxc) {
 
 int main(void) {
 	printf("test_chain\n");
+
+	/* ── packed floats ── */
+	{
+		enum { N = 1000 };   /* not a whole number of groups */
+		float x[N], y[N], z[N];
+		signed char q[N + 64], q2[N + 64];
+		uint64_t r = 7;
+		for (int i = 0; i < N; i++) {   /* groups of very different sizes, as a delta's units have */
+			r = r * 6364136223846793005ULL + 1442695040888963407ULL;
+			float u = (float)((r >> 40) & 0xffffff) / 16777216.0f - 0.5f;
+			x[i] = u * (i < 64 ? 1e-3f : i < 128 ? 3e2f : i < 192 ? 0.0f : i < 256 ? 1e-30f : 0.02f);
+		}
+		x[300] = 0.5f;   /* one big float in a group of small ones */
+		ck(ch_q8_len(N) == N + 16 && ch_q8_len(64) == 65 && ch_q8_len(0) == 0, "packed: one byte a float and one a group of 64");
+		int ok = ch_q8_pack(x, N, q) == 0 && ch_q8_unpack(q, N, y) == 0, near = 1;
+		for (int g = 0; ok && g < (N + 63) / 64; g++) {
+			float mx = 0;
+			for (int i = g * 64; i < N && i < g * 64 + 64; i++) mx = fabsf(x[i]) > mx ? fabsf(x[i]) : mx;
+			for (int i = g * 64; i < N && i < g * 64 + 64; i++) near &= fabsf(y[i] - x[i]) <= mx / 126.0f || (mx < 1e-37f && y[i] == 0);
+		}
+		ck(ok && near, "packed: every float back within half a step of its group's scale");
+		int zeros = 1;
+		for (int i = 128; i < 192; i++) zeros &= y[i] == 0;
+		ck(zeros, "packed: a group of zeros comes back zeros");
+		ok = ok && ch_q8_pack(y, N, q2) == 0 && ch_q8_unpack(q2, N, z) == 0;
+		ck(ok && !memcmp(y, z, sizeof y), "packed: packing what unpacking made gives the same floats, bit for bit");
+		memcpy(q2, q, sizeof q); q2[16 + 5] = -128;
+		ck(ch_q8_unpack(q2, N, z) != 0, "packed: a value of -128 is not one this writes");
+		memcpy(q2, q, sizeof q); q2[3] = 121;
+		ck(ch_q8_unpack(q2, N, z) != 0, "packed: nor an exponent that could make a float not finite");
+		x[9] = NAN;
+		ck(ch_q8_pack(x, N, q) != 0, "packed: a float not finite does not pack");
+	}
 
 	/* ── sha256 ── */
 	ck(hash_is("", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "sha256 of nothing");
@@ -373,6 +428,30 @@ int main(void) {
 		ck(ch_verify(DIRP, 0) == 0, "rules: with the switch at block 4, they verify again");
 	}
 
+	/* cold: no optimizer of its own and none at genesis. A fresh one's first steps are about lr in
+	   every weight and made the loss worse, so a job's worth of steps at lr 0 fill its moments first */
+	{
+		char gp[512], gs[512], op[512], hex[65], dp[600];
+		at(gp, "genesis.opt"); at(gs, "genesis.opt.aside"); at(op, "trainers/dan.opt");
+		tr_model *tm = tr_load(model_path, NULL, NULL, NULL);
+		float *before = tm ? malloc(tr_n_params(tm) * 4) : NULL;
+		if (before) memcpy(before, tr_params(tm), tr_n_params(tm) * 4);
+		ck(rename(gp, gs) == 0 && ch_train(DIRP, "dan", KEY("dan"), hex) == 0, "a trainer with no optimizer anywhere trains a job");
+		ck(tm && !tr_load_opt(tm, op, NULL) && *tr_step(tm) == 2 * p.steps, "cold, it primes a job's worth of steps first, then trains its job");
+		snprintf(dp, sizeof dp, "pending/%s.dlt", hex);
+		remove((at(gp, dp), gp)); remove(op); at(gp, "genesis.opt");
+		ck(rename(gs, gp) == 0, "genesis's optimizer back");
+		free(before); tr_free(tm);
+	}
+	{	/* the lr a job trains at: the first chain's is three tenths of its 1e-3 from block 71 */
+		ch_config fc = tcfg;
+		static const char *first = "a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9";
+		for (int i = 0; i < 32; i++) sscanf(first + 2 * i, "%2hhx", &fc.genesis[i]);
+		fc.p.lr = 1e-3f;
+		ck(ch_lr(&fc, 70) == 1e-3f && ch_lr(&fc, 71) == 1e-3f * 0.3f && ch_lr(&tcfg, 71) == tcfg.p.lr,
+		   "lr: the first chain's is 3e-4 from block 71, and any other chain's is its own");
+	}
+
 	/* a job trained a sequence a pass (SPEL_MICRO, a phone's tab): the same job on a copy,
 	   the passes adding up to the batch's gradient, so the same delta but for rounding */
 	{
@@ -386,23 +465,27 @@ int main(void) {
 		unsetenv("SPEL_MICRO");
 		ck(ok1 && ok2, "micro: the job trained whole and a sequence a pass");
 		snprintf(f1, sizeof f1, "%s/pending/%s.dlt", DIRP, c1); snprintf(f2, sizeof f2, "%s/pending/%s.dlt", cp, c2);
-		FILE *a1 = ok1 ? fopen(f1, "rb") : NULL, *a2 = ok2 ? fopen(f2, "rb") : NULL;
+		size_t l1 = 0, l2 = 0;
+		unsigned char *a1 = ok1 ? slurp_abs(f1, &l1) : NULL, *a2 = ok2 ? slurp_abs(f2, &l2) : NULL;
 		ch_dhead h1, h2;
-		int heads = a1 && a2 && fread(&h1, sizeof h1, 1, a1) == 1 && fread(&h2, sizeof h2, 1, a2) == 1 && h1.n == h2.n && h1.n > 0;
+		int heads = a1 && a2 && l1 > sizeof h1 + CH_SIG && l2 > sizeof h2 + CH_SIG;
+		if (heads) { memcpy(&h1, a1, sizeof h1); memcpy(&h2, a2, sizeof h2); heads = h1.n == h2.n && h1.n > 0; }
+		float *x1 = heads ? unpack_units(a1 + sizeof h1, l1 - sizeof h1 - CH_SIG, h1.n, 1) : NULL;
+		float *x2 = heads ? unpack_units(a2 + sizeof h2, l2 - sizeof h2 - CH_SIG, h2.n, 1) : NULL;
+		heads = heads && x1 && x2;
 		double dd = 0, nn = 0;
 		int same = 1;
 		for (uint64_t i = 0; heads && i < h1.n; i++) {
-			float x, y;
-			if (fread(&x, 4, 1, a1) != 1 || fread(&y, 4, 1, a2) != 1) { heads = 0; break; }
+			float x = x1[i], y = x2[i];
 			dd += (double)(x - y) * (x - y); nn += (double)x * x; same &= x == y;
 		}
-		if (a1) fclose(a1);
-		if (a2) fclose(a2);
+		free(a1); free(a2); free(x1); free(x2);
 		char msg[200];
 		snprintf(msg, sizeof msg, "micro: the same job's delta, %.2g apart (relative), last-step loss %.5f and %.5f",
 		         nn > 0 ? sqrt(dd / nn) : -1.0, heads ? h1.train_loss : -1.0, heads ? h2.train_loss : -1.0);
 		ck(heads && nn > 0 && sqrt(dd / nn) < 1e-3 && fabs(h1.train_loss - h2.train_loss) < 1e-4, msg);
-		ck(heads && !same, "micro: and not the whole batch's to the bit: the passes did run");
+		/* packing rounds both to the same bytes, near enough; the passes show in the job's own loss */
+		ck(heads && (!same || memcmp(&h1.train_loss, &h2.train_loss, sizeof h1.train_loss)), "micro: and not the whole batch's to the bit: the passes did run");
 		char op[512];
 		at(op, "trainers/dave.opt");
 		ck(remove(f1) == 0 && remove(op) == 0, "micro: dave's delta and optimizer cleared away");
@@ -477,7 +560,7 @@ int main(void) {
 		ck(ch_prune(DIRP, 1, 0) == 0, "prune cuts the floats off blocks 1 and 2");
 		size_t l1 = 0, l3 = 0, hl = 0;
 		unsigned char *b1 = slurp("blocks/000001.blk", &l1), *b3 = slurp("blocks/000003.blk", &l3), *hp = NULL;
-		ck(b1 && b3 && l1 == sizeof(ch_bhead) + 2 * sizeof(ch_contrib) && l3 > sizeof(ch_bhead) + np * 4,
+		ck(b1 && b3 && l1 == sizeof(ch_bhead) + 2 * sizeof(ch_contrib) && l3 > sizeof(ch_bhead) + np && l3 < sizeof(ch_bhead) + np * 2,
 		   "block 1 is its head part alone, block 3 still whole");
 		ck(ch_verify(DIRP, 0) != 0, "verify needs every block whole");
 		ck(ch_head_part(DIRP, 3, &hp, &hl) == 0 && hl == sizeof(ch_bhead) + sizeof(ch_contrib), "a whole block's head part");
@@ -711,11 +794,11 @@ int main(void) {
 		char name[128];
 		snprintf(name, sizeof name, "pending/%s.dlt", a1);
 		size_t dl_len = 0; unsigned char *db = slurp(name, &dl_len);
-		ck(db && dl_len == sizeof(ch_dhead) + 4 + 2 * 4 + 2 * ex * 4 + CH_SIG && dl_len < mnp * 4,
-		   "her delta is exactly her two experts, under a dense delta's size");
+		ck(db && dl_len == sizeof(ch_dhead) + 4 + 2 * 4 + 2 * ch_q8_len(ex) + CH_SIG && dl_len < mnp,
+		   "her delta is exactly her two experts, packed, under a dense delta's size");
 		ch_dhead hd; uint32_t n = 0, un2[2] = { 0 };
 		if (db) { memcpy(&hd, db, sizeof hd); memcpy(&n, db + sizeof hd, 4); memcpy(un2, db + sizeof hd + 4, 8); }
-		ck(db && hd.version == CH_UNITS && hd.n == 2 * ex && n == 2 && un2[0] == au[0] && un2[1] == au[1],
+		ck(db && hd.version == (CH_UNITS | CH_Q8) && hd.n == 2 * ex && n == 2 && un2[0] == au[0] && un2[1] == au[1],
 		   "version 2: the units the hash dealt her, then their floats");
 		free(db);
 		char mp[512];
@@ -758,7 +841,7 @@ int main(void) {
 	int na = 0, npu = 0;
 	float *da = read_pending(a2, &dh, ua, 2, &na), *dp = read_pending(pa, &dh, up, 2, &npu);
 	tr_model *pmod = tr_load(moe_path, NULL, NULL, NULL), *tm = NULL;
-	ck(ch_seal(DIRP) == 0 && read_head(1, &bh, cs, 8) == 0 && bh.version == CH_UNITS && bh.ncontrib == 2 && bh.nmerged == 2 &&
+	ck(ch_seal(DIRP) == 0 && read_head(1, &bh, cs, 8) == 0 && bh.version == (CH_UNITS | CH_Q8) && bh.ncontrib == 2 && bh.nmerged == 2 &&
 	   bh.n == 4 * ex, "seal merges both into block 1, four experts' floats");
 	{
 		char bp[512]; at(bp, "tip.mlf2");
@@ -847,7 +930,9 @@ int main(void) {
 		unsigned char *bb = slurp("blocks/000002.blk", &bl), *tb = slurp("tip", &tl), *mb = slurp("tip.mlf2", &ml);
 		size_t hl = sizeof(ch_bhead) + 3 * sizeof(ch_contrib);   /* head and contributions */
 		uint32_t n = 0, ul0[3] = { 0 };
-		int shape = bb && tb && mb && bl == hl + 4 + 12 + 3 * ex * 4;
+		int shape = bb && tb && mb && bl == hl + 4 + 12 + 3 * ch_q8_len(ex);
+		float *f0 = shape ? unpack_units(bb + hl + 16, bl - hl - 16, 3 * ex, 3) : NULL;
+		shape = shape && f0;
 		if (shape) { memcpy(&n, bb + hl, 4); memcpy(ul0, bb + hl + 4, 12); shape = n == 3 && ul0[0] >= 1 && ul0[0] <= 4 && ul0[2] < 8; }
 		ck(shape, "block 2 as it should be: three units, the first of layer 0, none of them expert (1, 3)");
 		const char *says[4] = { "a block naming an expert no merged trainer was dealt breaks the chain, though re-tipped",
@@ -863,8 +948,9 @@ int main(void) {
 			unsigned char *t = calloc(1, tl2);
 			float *f = (float *)(t + hl + 4 + 4 * (size_t)nk);
 			memcpy(t, bb, hl); ((ch_bhead *)t)->n = (uint64_t)nf * ex;
+			((ch_bhead *)t)->version &= ~(uint32_t)CH_Q8;   /* written as plain floats, which still read */
 			memcpy(t + hl, &(uint32_t){ (uint32_t)nk }, 4); memcpy(t + hl + 4, ul, 4 * (size_t)nk);
-			memcpy(f, bb + hl + 16, 3 * ex * 4);
+			memcpy(f, f0, 3 * ex * 4);
 			for (size_t j = 0; nf == 4 && j < ex; j++) f[3 * ex + j] = nk == 4 ? 0.01f : 0.0f;
 			size_t hp = hl + 4 + 4 * (size_t)nk;   /* the head part; the floats go in by their hash */
 			sha256(t + hp, tl2 - hp, ((ch_bhead *)t)->body);
@@ -891,9 +977,21 @@ int main(void) {
 			ck(ch_verify(DIRP, 0) != 0, says[kind]);
 			free(t);
 		}
+		if (shape) {   /* the same block as plain floats, the way every block before packing was written: it replays */
+			size_t hp = hl + 16, tl2 = hp + 3 * ex * 4;
+			unsigned char *t = malloc(tl2), hh[32]; char hx[65], line[96];
+			memcpy(t, bb, hp); memcpy(t + hp, f0, 3 * ex * 4);
+			((ch_bhead *)t)->version &= ~(uint32_t)CH_Q8;
+			sha256(t + hp, tl2 - hp, ((ch_bhead *)t)->body);
+			sha256(t, hp, hh); sha256_hex(hh, hx);
+			snprintf(line, sizeof line, "2 %s\n", hx);
+			spit("blocks/000002.blk", t, tl2); spit("tip", line, strlen(line)); spit("tip.mlf2", mb, ml);
+			ck(ch_verify(DIRP, 1) == 0, "a block of plain floats, as blocks were before packing, still replays");
+			free(t);
+		}
 		if (shape) { spit("blocks/000002.blk", bb, bl); spit("tip", tb, tl); spit("tip.mlf2", mb, ml); }
 		ck(shape && ch_verify(DIRP, 1) == 0, "put back, it holds again");
-		free(bb); free(tb); free(mb);
+		free(bb); free(tb); free(mb); free(f0);
 	}
 	tr_free(pmod);
 
@@ -960,7 +1058,7 @@ int main(void) {
 		uint32_t u1[2] = { 9, 9 }, u2[2] = { 9, 9 };
 		int n1 = 0, n2 = 0;
 		float *d1 = read_pending(c1, &h1, u1, 2, &n1), *d2 = read_pending(c2, &h2, u2, 2, &n2);
-		ck(d1 && d2 && n1 == 1 && n2 == 1 && u1[0] == 0 && u2[0] == 0 && h1.n == ex0 && h2.n == ex0 && h1.version == CH_UNITS,
+		ck(d1 && d2 && n1 == 1 && n2 == 1 && u1[0] == 0 && u2[0] == 0 && h1.n == ex0 && h2.n == ex0 && h1.version == (CH_UNITS | CH_Q8),
 		   "each delta is unit 0, the trunk's floats and no expert's");
 		int moved = 0;
 		for (size_t j = 0; d1 && j < ex0; j++) moved += d1[j] != 0;
@@ -985,16 +1083,16 @@ int main(void) {
 		}
 		ck(s2 && bh.ncontrib == 3 && fair >= 0 && cs[fair].state == CH_REJECTED, "a zero trunk delta lands and fails");
 		ck(s2 && bh.difficulty == pt.difficulty && d3 != pt.difficulty, "the first trunk round meets the config's difficulty, not the expert rounds' retargeted one");
-		ck(s2 && (m1 || m2) && bh.n == ex0 && bh.version == CH_UNITS, "block 2 carries the trunk");
+		ck(s2 && (m1 || m2) && bh.n == ex0 && bh.version == (CH_UNITS | CH_Q8), "block 2 carries the trunk");
 		tr_model *tip = tr_load(bp, NULL, NULL, NULL);
 		int okt = tip && par && d1 && d2, mean = 1, exs = 1;
 		if (okt) {
 			const float *q = tr_params(tip), *b0 = tr_params(par);
-			for (size_t j = 0; j < ex0; j++) {
-				float dl = m1 && m2 ? (0.0f + d1[j] + d2[j]) / 2.0f : m1 ? d1[j] : d2[j];
-				float w = b0[j] + dl;
-				mean &= !memcmp(&w, &q[j], 4);
-			}
+			float *dl = malloc(ex0 * 4);
+			for (size_t j = 0; j < ex0; j++) dl[j] = m1 && m2 ? (0.0f + d1[j] + d2[j]) / 2.0f : m1 ? d1[j] : d2[j];
+			q8_trip(dl, ex0);
+			for (size_t j = 0; j < ex0; j++) { float w = b0[j] + dl[j]; mean &= !memcmp(&w, &q[j], 4); }
+			free(dl);
 			exs = !memcmp(q + ex0, b0 + ex0, (mnp - ex0) * 4);
 		}
 		ck(okt && mean, m1 && m2 ? "the tip's trunk is the parent's plus the mean of both, bit for bit" : "the tip's trunk is the parent's plus the one that merged, bit for bit");
@@ -1026,7 +1124,7 @@ int main(void) {
 		ck(ch_init(DIRP, moe_path, NULL, text_path, &pd) == 0 && ch_train(DIRP, "dora", KEY("dora"), dc) == 0, "a model with experts trains on a dense chain");
 		snprintf(name, sizeof name, "pending/%s.dlt", dc);
 		size_t dl_len = 0; unsigned char *db = slurp(name, &dl_len);
-		ck(db && dl_len == sizeof(ch_dhead) + mnp * 4 + CH_SIG && ((ch_dhead *)db)->version == CH_VERSION, "its delta is a dense one, every weight");
+		ck(db && dl_len == sizeof(ch_dhead) + ch_q8_len(mnp) + CH_SIG && ((ch_dhead *)db)->version == (CH_VERSION | CH_Q8), "its delta is a dense one, every weight, packed");
 		free(db);
 		ck(ch_seal(DIRP) == 0 && ch_verify(DIRP, 1) == 0, "and it seals and replays");
 	}

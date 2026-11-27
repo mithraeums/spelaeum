@@ -59,6 +59,17 @@ static int http(const char *args) {
 	if (p) { if (fscanf(p, "%d", &code) != 1) code = 0; pclose(p); }
 	return code;
 }
+/* where a GET is sent on: the status and the Location, as "302 /#train" */
+static const char *http_to(const char *args) {
+	static char out[300];
+	char cmd[1400];
+	snprintf(cmd, sizeof cmd, "curl -s -o /dev/null -w '%%{http_code} %%header{location}' %s", args);
+	FILE *p = popen(cmd, "r");
+	out[0] = 0;
+	if (p) { if (!fgets(out, sizeof out, p)) out[0] = 0; pclose(p); }
+	out[strcspn(out, "\r\n")] = 0;
+	return out;
+}
 static long fsize(const char *path) { struct stat st; return stat(path, &st) == 0 ? (long)st.st_size : -1; }
 static int same_file(const char *a, const char *b) {
 	char cmd[1200];
@@ -212,6 +223,19 @@ int main(void) {
 	ck(http(a) == 404, "nor is anything else in the directory");
 	snprintf(a, sizeof a, "'%schain.cfg'", url);
 	ck(http(a) == 200, "the config is");
+	/* a browser sent to a page this does not have lands on the page, at the panel it names */
+	snprintf(a, sizeof a, "-H 'Accept: text/html,*/*' '%strain'", url);
+	ck(!strcmp(http_to(a), "302 /#train"), "a browser at /train goes to the page's train panel");
+	snprintf(a, sizeof a, "-H 'accept: text/html' '%scave/'", url);
+	ck(!strcmp(http_to(a), "302 /#cave"), "and at /cave/ to the cave");
+	snprintf(a, sizeof a, "-H 'Accept: text/html' '%strainers/ann.opt'", url);
+	ck(!strcmp(http_to(a), "302 /"), "anything longer goes to the page itself");
+	snprintf(a, sizeof a, "-H 'Accept: text/html' '%sTrain'", url);
+	ck(!strcmp(http_to(a), "302 /"), "and so does a word this does not take as a panel");
+	snprintf(a, sizeof a, "'%strain'", url);
+	ck(http(a) == 404, "curl and the trainers, which never ask for a page, still get a 404");
+	snprintf(a, sizeof a, "-H 'Accept: text/html' '%schain.cfg'", url);
+	ck(http(a) == 200, "and a file this serves is served to a browser too");
 	snprintf(a, sizeof a, "-X DELETE '%stip'", url);
 	ck(http(a) == 405, "only GET and POST");
 	snprintf(b, sizeof b, "build/test_net-%ld.junk", pid);

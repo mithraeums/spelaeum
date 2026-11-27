@@ -1,4 +1,13 @@
 <p align="center">
+  <a href="https://spelaeum.mithraeum.studio">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://mithraeums.github.io/assets/banner-spelaeum-night.png"/>
+      <img src="https://mithraeums.github.io/assets/banner-spelaeum.png" alt="Spelaeum: one model, trained by whoever shows up" width="100%"/>
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <em>Spelaeum: one open model, trained by many machines in rounds. The chain is the model. <code>spel</code>.</em>
 </p>
 
@@ -19,6 +28,31 @@ The first chain runs at [spelaeum.mithraeum.studio](https://spelaeum.mithraeum.s
 
 Each round, trainers train on the slices of the data they are dealt, and the jobs that make the model better go into the next block under the keys that did them. The work a trainer proves is useful work: a training job that made the model better.
 
+<!-- shots: the live page, paper by day and night in dark mode; width only, never a height -->
+<p align="center">
+  <img src="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/train.gif?raw=true" alt="a browser tab training the first chain: it fetches the data and the model, warms up its optimizer, trains its 30 steps and sends the delta, which the coordinator takes" width="100%"/><br/>
+  <sub><b>press start</b>: the tab fetches the chain, trains its job and sends it, every round, until you close it (sped up)</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/cave-night.png?raw=true"/>
+    <img src="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/cave.png?raw=true" alt="the page's first panel: trained by whoever shows up, the chain's height, perplexity and the time to the next seal" width="100%"/>
+  </picture><br/>
+  <sub><b>the cave</b>: the live chain, its height, perplexity and the next seal</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/chain-night.png?raw=true"/><img src="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/chain.png?raw=true" alt="the chain panel: every block, what merged and what was held, and its perplexity" width="100%"/></picture></td>
+    <td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/credit-night.png?raw=true"/><img src="https://github.com/mithraeums/mithraeums.github.io/blob/main/assets/readme-screenshots/spelaeum/credit.png?raw=true" alt="the credit panel: the seven grades and the board of trainers" width="100%"/></picture></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>the chain</b>: each block, what merged and what was held</sub></td>
+    <td align="center"><sub><b>credit</b>: work counted per key, graded Corax to Pater</sub></td>
+  </tr>
+</table>
+
 ## How it works
 
 - **the chain is the model**: block 0 is a starting model, every block after it is a weight delta and its parent's hash; replaying the chain rebuilds the model bit for bit
@@ -28,6 +62,7 @@ Each round, trainers train on the slices of the data they are dealt, and the job
 - **commit, then reveal**: a trainer commits to its delta by hash; the round's seed is made from every commit and picks the text the deltas are checked on, from slices nobody trained that round
 - **proof of loss**: a delta counts when it cuts the loss on that text by the difficulty; checking is forward passes, a small part of the cost of training
 - **the same on every machine**: the loss is worked out in integers (int8 products, int32 sums, a fixed-point softmax), so a laptop, a phone's browser and a rented GPU box score a delta to the same bit, and a check is a match, not a tolerance; merging is plain float adds and divides, exact everywhere, so a replay is bit for bit on any of them
+- **packed deltas**: a delta and a block carry their floats as int8, a power-of-two scale for each 64 of them, about a quarter of the floats' size; unpacking is exact everywhere and the check runs on what unpacks, so it still matches to the bit. Blocks from before packing still read
 - **difficulty retargets**: a little up when most deltas pass, a lot down when most fail, so about nine in ten honest jobs pass; a round where nothing passes still seals a small block that records the tries and leaves the model as it was, and a round nobody trained in seals nothing
 - **merge**: every delta that passes merges into the round's block, unless the best one alone does better
 - **credit**: each block records who trained what; `spel credit` adds it up per key, the operations its passed jobs took and a grade from Corax to Pater, each ten times the last

@@ -5,15 +5,24 @@ All notable changes to Spelaeum (`spel`).
 ## [Unreleased]
 
 ### changed
+- deltas and blocks are packed: int8 floats, a power-of-two scale for each 64 a unit, about a quarter of the size (59 MB to 15 MB a delta on the first chain); unpacking is exact on every machine and checks run on what unpacks, so a block is still its trainers' deltas to the bit, and its loss in packing moved a job's loss by 0.0001; blocks and deltas of plain floats still read
+- the first chain trains at lr 3e-4 from block 71 (was 1e-3): by block 59 a warm trainer's job cut the loss 0.010 at 1e-3 and 0.040 at 3e-4. Nothing checks the lr, so this is the trainer's default and moves no rule
 - difficulty rule 2: up 5% when most of a round's jobs pass, down 30% when most fail, so it settles near nine in ten passing; the first chain switches at block 64, a new chain uses it from block 1
 - the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
 
 ### added
+- a banner, the page training a job, and screenshots of the page in the README
+- a preview card for links to the page (`og.png`), a home-screen icon, and the phone bar following the theme
 - `spel serve --per-address N` (16): deltas one address may send a round, the address kept only as a hash
 - a request has 10 seconds to send its headers and a round to finish; the trainer's curl gives up on a stalled download
 - a job the GPU fails trains on the CPU in the same round, and the console shows the GPU's whole error
 
 ### fixed
+- a tab left every block it fetched in the browser's storage, up to 8 whole ones a visit, and a later visit never read them again: a visit now clears what earlier ones left (blocks, another name's optimizer, other chains' folders), keeping the data, genesis and its own optimizer
+- in a private window the data did not fit the browser's storage, its file was cut off without an error and the first start failed ("damaged") before a retry 30 s later: a short write now sends the file to memory at once
+- the join panel's commands were cut off in their narrow boxes: they wrap
+- a new trainer's first jobs made the loss worse and were refused (every newcomer on the first chain, three or four rounds each): with no optimizer it now fills one first, a job's worth of steps at lr 0, and a tab keeps its optimizer in the browser's storage, so a second visit is not cold again
+- a link to any page but the root (`/train`, `/cave/`, a cut-off address) gave a browser a bare "not here": a browser now lands on the page, at the panel the address names
 - GPU training in Chrome: a kernel given one buffer twice bound it to two writable bindings, which Chrome refuses; it is bound once now
 - the page on a phone: the nav no longer drags the page, a tap no longer zooms, a #panel link opens the right panel
 - links back to mithraeum.studio

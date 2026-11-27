@@ -69,12 +69,23 @@ static int send_all(int fd, const void *b, size_t n) {
 static void answer(int fd, int code, const char *type, const void *body, size_t len) {
 	char h[256];
 	const char *msg = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-	                  code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : "Service Unavailable";
+	                  code == 302 ? "Found" : code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : "Service Unavailable";
 	int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\n"
 	                 "Access-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", code, msg, type, len);
 	if (send_all(fd, h, (size_t)k) == 0 && len) send_all(fd, body, len);
 }
 static void say(int fd, int code, const char *text) { answer(fd, code, "text/plain; charset=utf-8", text, strlen(text)); }
+/* a browser that asks for a page this does not have (a link typed as /train, or cut short) goes
+ * to the page: /word to its panel /#word, anything else to /. curl and the trainers never ask
+ * for text/html, so they still get the 404 */
+static void to_page(int fd, const char *path) {
+	size_t n = strspn(path + 1, "abcdefghijklmnopqrstuvwxyz");
+	int word = n && n <= 16 && (!path[1 + n] || (path[1 + n] == '/' && !path[2 + n]));
+	char h[200];
+	int k = snprintf(h, sizeof h, "HTTP/1.1 302 Found\r\nLocation: /%s%.*s\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+	                 word ? "#" : "", word ? (int)n : 0, path + 1);
+	send_all(fd, h, (size_t)k);
+}
 
 static void send_file(int fd, const char *path, const char *type) {
 	int f = open(path, O_RDONLY);
@@ -444,10 +455,16 @@ static void handle(int fd, const srv *v, long long seal, const char *peer) {
 	char *q = strchr(path, '?');
 	if (q) *q = 0;
 	long long len = -1;
+	int page = 0;   /* a browser asking for a page */
 	char addr[64];
 	snprintf(addr, sizeof addr, "%s", peer);
 	for (char *l = strstr(h, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
 		if (!strncasecmp(l + 2, "content-length:", 15)) len = atoll(l + 17);
+		else if (!strncasecmp(l + 2, "accept:", 7)) {
+			char *e = strstr(l + 2, "\r\n");
+			size_t k = e ? (size_t)(e - l - 2) : strlen(l + 2);
+			for (size_t i = 7; i + 9 <= k && !page; i++) page = !strncasecmp(l + 2 + i, "text/html", 9);
+		}
 		/* behind the proxy on this machine the client is the last address it added; anyone else's header is ignored */
 		else if (!strcmp(peer, "127.0.0.1") && !strncasecmp(l + 2, "x-forwarded-for:", 16)) {
 			char *e = strstr(l + 2, "\r\n"), *s = l + 18;
@@ -546,6 +563,7 @@ static void handle(int fd, const srv *v, long long seal, const char *peer) {
 	if (!strncmp(path, "/pending/", 9)) { round_delta(fd, dir, path); return; }
 	const char *name = served(path);
 	char fp[PATHN];
+	if (!name && page) { to_page(fd, path); return; }
 	if (!name || pj(fp, dir, name)) { say(fd, 404, "not here\n"); return; }
 	send_file(fd, fp, "application/octet-stream");
 }

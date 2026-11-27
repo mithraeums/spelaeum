@@ -323,6 +323,69 @@ static int cmp32(const void *a, const void *b) { return memcmp(a, b, 32); }
 /* sha256 of every weight as a float: what a block head says its model is */
 static void model_hash(const tr_model *m, unsigned char out[32]) { sha256(tr_params((tr_model *)m), tr_n_params(m) * sizeof(float), out); }
 
+/* ── packed floats (chain.h): an int8 exponent a group, then an int8 a float ── */
+
+#define Q8_EMAX 120   /* 127 x 2^120 is still finite */
+size_t ch_q8_len(size_t n) { return (n + CH_Q8_GROUP - 1) / CH_Q8_GROUP + n; }
+/* x into dst, ch_q8_len(n) bytes: each group's exponent the least with 127 x 2^e at
+ * least its biggest float, so every q fits and q x 2^e is exact. Only the writer
+ * rounds; nobody needs to round the same way. 0, or -1 for a float not finite */
+int ch_q8_pack(const float *x, size_t n, signed char *dst) {
+	size_t ng = (n + CH_Q8_GROUP - 1) / CH_Q8_GROUP;
+	signed char *q = dst + ng;
+	for (size_t g = 0; g < ng; g++) {
+		size_t a = g * CH_Q8_GROUP, z = a + CH_Q8_GROUP < n ? a + CH_Q8_GROUP : n;
+		float mx = 0;
+		for (size_t j = a; j < z; j++) { if (!isfinite(x[j])) return -1; if (fabsf(x[j]) > mx) mx = fabsf(x[j]); }
+		int k = 0, e = -128;
+		if (mx > 0) { float fr = frexpf(mx, &k); e = fr <= 127.0f / 128.0f ? k - 7 : k - 6; }
+		if (e < -128) e = -128;   /* a group this small packs to zeros, or nearly */
+		if (e > Q8_EMAX) return -1;
+		dst[g] = (signed char)e;
+		for (size_t j = a; j < z; j++) {
+			long v = lrintf(ldexpf(x[j], -e));
+			q[j] = (signed char)(v > 127 ? 127 : v < -127 ? -127 : v);
+		}
+	}
+	return 0;
+}
+int ch_q8_unpack(const signed char *src, size_t n, float *dst) {
+	size_t ng = (n + CH_Q8_GROUP - 1) / CH_Q8_GROUP;
+	const signed char *q = src + ng;
+	for (size_t g = 0; g < ng; g++) {
+		int e = src[g];
+		if (e > Q8_EMAX) return -1;
+		size_t a = g * CH_Q8_GROUP, z = a + CH_Q8_GROUP < n ? a + CH_Q8_GROUP : n;
+		for (size_t j = a; j < z; j++) { if (q[j] == -128) return -1; dst[j] = ldexpf((float)q[j], e); }
+	}
+	return 0;
+}
+/* a delta's or block's floats packed unit by unit, each unit's groups its own, so units from
+ * different deltas side by side in a block are each their trainer's bytes */
+static size_t q8_units_len(const tr_model *m, int moe, const uint32_t *un, int nu) {
+	size_t n = 0, len;
+	for (int k = 0; k < nu; k++) { unit_at(m, moe, un[k], &len); n += ch_q8_len(len); }
+	return n;
+}
+static int q8_pack_units(const tr_model *m, int moe, const uint32_t *un, int nu, const float *x, signed char *dst) {
+	size_t len;
+	for (int k = 0; k < nu; k++) {
+		unit_at(m, moe, un[k], &len);
+		if (ch_q8_pack(x, len, dst)) return -1;
+		x += len; dst += ch_q8_len(len);
+	}
+	return 0;
+}
+static int q8_unpack_units(const tr_model *m, int moe, const uint32_t *un, int nu, const signed char *src, float *dst) {
+	size_t len;
+	for (int k = 0; k < nu; k++) {
+		unit_at(m, moe, un[k], &len);
+		if (ch_q8_unpack(src, len, dst)) return -1;
+		dst += len; src += ch_q8_len(len);
+	}
+	return 0;
+}
+
 void ch_seed(const unsigned char parent[32], const unsigned char (*commits)[32], int n, unsigned char out[32]) {
 	unsigned char (*s)[32] = n ? malloc((size_t)n * 32) : NULL;
 	if (n && s) { memcpy(s, commits, (size_t)n * 32); qsort(s, (size_t)n, 32, cmp32); }
@@ -363,6 +426,13 @@ int ch_rule(const unsigned char genesis[32], uint64_t height) {
 	switches_load();
 	for (int i = 0; i < nswitch; i++) if (!memcmp(switches[i].genesis, genesis, 32)) return height >= switches[i].at ? 2 : 1;
 	return 2;
+}
+
+float ch_lr(const ch_config *c, uint64_t height) {
+	unsigned char first[32];
+	if (!unhex("a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9", first) &&
+	    !memcmp(c->genesis, first, 32) && height >= 71) return c->p.lr * 0.3f;
+	return c->p.lr;
 }
 
 int64_t ch_window(int64_t ntok, int shards, int stripe, int s, uint64_t r, int T) {
@@ -453,7 +523,8 @@ static size_t head_len(const ch_bhead *hd, int moe, uint32_t nu) {
  * *delta = NULL when the file was pruned to its head part. *buf owns what was read;
  * *hlen, when not NULL, the head part's length. */
 static int read_block_at(const char *path, int moe, unsigned char **buf, ch_bhead **h, ch_contrib **cs,
-                         const uint32_t **un, uint32_t *nu, const float **delta, unsigned char hash[32], size_t *hlen) {
+                         const uint32_t **un, uint32_t *nu, const float **delta, unsigned char hash[32], size_t *hlen,
+                         const tr_model *m) {
 	FILE *f = fopen(path, "rb");
 	if (!f) { fprintf(stderr, "chain: cannot read %s\n", path); return -1; }
 	struct stat st;
@@ -463,12 +534,14 @@ static int read_block_at(const char *path, int moe, unsigned char **buf, ch_bhea
 	unsigned char *b = NULL;
 	int ok = fstat(fileno(f), &st) == 0 && st.st_size >= 0 && fread(&hd, sizeof hd, 1, f) == 1;
 	if (ok) len = (size_t)st.st_size;
-	ok = ok && !memcmp(hd.magic, "HKBK", 4) && hd.version == (moe ? CH_UNITS : CH_VERSION) && hd.ncontrib <= 1u << 20;
+	ok = ok && !memcmp(hd.magic, "HKBK", 4) && (hd.version & ~(uint32_t)CH_Q8) == (moe ? CH_UNITS : CH_VERSION) && hd.ncontrib <= 1u << 20;
 	if (ok) { at = sizeof hd + (size_t)hd.ncontrib * sizeof(ch_contrib); ok = len >= at + (moe ? 4 : 0); }
 	if (ok && moe) ok = fseek(f, (long)at, SEEK_SET) == 0 && fread(&n, 4, 1, f) == 1 && n <= (len - at - 4) / 4;
 	if (ok) head = head_len(&hd, moe, n);
-	int whole = ok && hd.n <= (len - head) / 4 && len == head + hd.n * 4;
-	ok = ok && (whole || len == head);   /* whole, or pruned to its head part */
+	/* whole, or pruned to its head part; packed floats are as long as their units make them, which
+	   the unpacking below holds them to */
+	int whole = ok && (!hd.n ? len == head : len > head && (hd.version & CH_Q8 ? hd.n <= len - head : hd.n <= (len - head) / 4 && len == head + hd.n * 4));
+	ok = ok && (whole || len == head) && (!whole || !delta || !(hd.version & CH_Q8) || m);
 	size_t want = delta && whole ? len : head;
 	if (ok && (!(b = malloc(want + 1)) || fseek(f, 0, SEEK_SET) != 0 || fread(b, 1, want, f) != want)) ok = 0;
 	fclose(f);
@@ -478,6 +551,15 @@ static int read_block_at(const char *path, int moe, unsigned char **buf, ch_bhea
 			unsigned char bh[32];
 			sha256(b + head, len - head, bh);
 			ok = !memcmp(bh, hd.body, 32);
+		}
+		if (ok && delta && whole && hd.n && (hd.version & CH_Q8)) {   /* the floats unpacked unit by unit, after the head part */
+			static const uint32_t all = 0;
+			const uint32_t *bu = moe ? (const uint32_t *)(b + at + 4) : &all;
+			int nb = moe ? (int)n : 1;
+			unsigned char *u = units_len(m, moe, bu, nb) == hd.n && q8_units_len(m, moe, bu, nb) == len - head ? malloc(head + hd.n * 4 + 1) : NULL;
+			ok = u && q8_unpack_units(m, moe, bu, nb, (const signed char *)(b + head), (float *)(u + head)) == 0;
+			if (ok) memcpy(u, b, head);
+			if (!ok) free(u); else { free(b); b = u; }
 		}
 	}
 	if (!ok) { fprintf(stderr, "chain: %s is damaged\n", path); free(b); return -1; }
@@ -490,7 +572,7 @@ static int read_block_at(const char *path, int moe, unsigned char **buf, ch_bhea
 }
 static int read_block(const char *path, int moe, unsigned char **buf, ch_bhead **h, ch_contrib **cs,
                       const uint32_t **un, uint32_t *nu, const float **delta, unsigned char hash[32]) {
-	return read_block_at(path, moe, buf, h, cs, un, nu, delta, hash, NULL);
+	return read_block_at(path, moe, buf, h, cs, un, nu, delta, hash, NULL, NULL);
 }
 
 /* the difficulty block h+1 must meet, from block h (or the config at genesis) */
@@ -713,8 +795,34 @@ int ch_train(const char *dir, const char *trainer, const ch_key *key, char commi
 	const char *mv = getenv("SPEL_MICRO");
 	int micro = mv && atoi(mv) > 0 && atoi(mv) < B ? atoi(mv) : B;
 	if (micro < B) fprintf(stderr, "  in passes of %d\n", micro);
+	/* cold, no optimizer of its own or the genesis one: a job's worth of steps at lr 0 first, so its
+	 * moments hold real gradients. Fresh moments make every step about lr in every weight, and a
+	 * cold trainer's first jobs made the loss worse (by 0.2 on block 59 of the first chain, 0.03
+	 * better primed). Its own randomness, so the job's windows are the job's */
+	uint64_t prng = rng ^ 0x7072696d65ull;
+	for (int s = 0; !strcmp(from, "cold") && s < c.p.steps; s++) {
+		tr_zero_grad(m);
+		for (int b = 0; b < B; b++) {
+			int64_t at = ch_window(d.n, c.p.shards, c.p.stripe, (int)shard, mix(prng++), T);
+			if (ids_read(&d, at, T + 1, win)) { fprintf(stderr, "train: could not read the data\n"); goto out; }
+			memcpy(in + (size_t)b * T, win, (size_t)T * sizeof(int));
+			memcpy(tg + (size_t)b * T, win + 1, (size_t)T * sizeof(int));
+		}
+		double l = 0;
+		for (int g = 0; g < B && l >= 0; g += micro) {
+			int k = B - g < micro ? B - g : micro;
+			double lg = tr_run(m, in + (size_t)g * T, tg + (size_t)g * T, k, T, 1.0f / ((float)B * T));
+			l = lg < 0 ? -1 : l + lg;
+		}
+		if (l < 0 || !isfinite(l)) { fprintf(stderr, "train: the loss went bad priming at step %d\n", s); goto out; }
+		if (moe) outside(m, un, nu, tr_grads(m), NULL);
+		tr_clip(m, 1.0);
+		tr_adamw(m, 0.0f, 0.0f, 0.9f, 0.95f, 1e-8f);
+		if ((s + 1) % every == 0 || s + 1 == c.p.steps) fprintf(stderr, "  priming %d/%d\n", s + 1, c.p.steps);
+	}
+	const float lr = ch_lr(&c, height + 1);
 	for (int s = 0; s < c.p.steps; s++) {
-		float lr = c.p.lr, lo_lr = lr / 10;
+		float lo_lr = lr / 10;
 		float rate = s < warm ? lr * (s + 1) / warm
 		           : lo_lr + 0.5f * (lr - lo_lr) * (1 + cosf(3.14159265f * (s - warm) / (float)(c.p.steps - warm > 0 ? c.p.steps - warm : 1)));
 		tr_zero_grad(m);
@@ -750,7 +858,7 @@ int ch_train(const char *dir, const char *trainer, const ch_key *key, char commi
 
 	ch_dhead h;
 	memset(&h, 0, sizeof h);
-	memcpy(h.magic, "HKDL", 4); h.version = moe ? CH_UNITS : CH_VERSION;
+	memcpy(h.magic, "HKDL", 4); h.version = (moe ? CH_UNITS : CH_VERSION) | CH_Q8;
 	memcpy(h.parent, parent, 32);
 	h.n = nd; h.shard = shard; h.steps = (uint32_t)c.p.steps; h.train_loss = loss;
 	memcpy(h.trainer, trainer, strlen(trainer)); memcpy(h.key, key->pk, 32);
@@ -759,12 +867,17 @@ int ch_train(const char *dir, const char *trainer, const ch_key *key, char commi
 	if (pj(path, dir, name)) goto out;
 	uint32_t nun = (uint32_t)nu;
 	unsigned char commit[32], sig[CH_SIG];
-	part ps[5] = { { &h, sizeof h }, { &nun, moe ? 4 : 0 }, { un, moe ? (size_t)nu * 4 : 0 }, { base, nd * sizeof(float) }, { sig, sizeof sig } };
+	size_t ql = q8_units_len(m, moe, un, nu);
+	signed char *qb = malloc(ql + 1);   /* the floats packed: what the seal checks is what they unpack to */
+	if (!qb || q8_pack_units(m, moe, un, nu, base, qb)) { fprintf(stderr, "train: the delta is not finite\n"); free(qb); goto out; }
+	part ps[5] = { { &h, sizeof h }, { &nun, moe ? 4 : 0 }, { un, moe ? (size_t)nu * 4 : 0 }, { qb, ql }, { sig, sizeof sig } };
 	sha256_ctx cc; sha256_init(&cc);   /* the commit is the file before its signature */
 	for (int i = 0; i < 4; i++) sha256_add(&cc, ps[i].p, ps[i].n);
 	sha256_done(&cc, commit);
 	sign_commit(key, parent, commit, h.trainer, sig);
-	if (write_hashed(path, ps, 5, NULL)) goto out;
+	int wf = write_hashed(path, ps, 5, NULL);
+	free(qb);
+	if (wf) goto out;
 	char final[PATHN];
 	sha256_hex(commit, commit_hex);
 	snprintf(name, sizeof name, "pending/%s.dlt", commit_hex);
@@ -816,11 +929,19 @@ static float *read_delta(const char *path, const unsigned char want[32], const u
 	if (!sig_ok(h->key, parent, hash, h->trainer, b + len - CH_SIG)) { *why = "its signature is not its key's"; goto bad; }
 	if ((nu = job_units(m, cp, height, parent, h->key, un)) < 1) { *why = "no units for it"; goto bad; }
 	at = sizeof *h + (moe ? 4 + 4 * (size_t)nu : 0); n = units_len(m, moe, un, nu);
-	if (h->version != (moe ? CH_UNITS : CH_VERSION)) { *why = moe ? "a dense delta on an expert chain" : "an expert delta on a dense chain"; goto bad; }
-	if (h->n != n || len != at + n * 4 + CH_SIG) { *why = "wrong size for this model"; goto bad; }
+	if ((h->version & ~(uint32_t)CH_Q8) != (moe ? CH_UNITS : CH_VERSION)) { *why = moe ? "a dense delta on an expert chain" : "an expert delta on a dense chain"; goto bad; }
+	if (h->n != n || len != at + (h->version & CH_Q8 ? q8_units_len(m, moe, un, nu) : n * 4) + CH_SIG) { *why = "wrong size for this model"; goto bad; }
 	if (h->shard != ch_shard(parent, h->key, cp->shards)) { *why = "trained on a shard it was not given"; goto bad; }
 	if (moe && (len < at || memcmp(b + sizeof *h, &(uint32_t){ (uint32_t)nu }, 4) || memcmp(b + sizeof *h + 4, un, 4 * (size_t)nu))) {
 		*why = "it names units it was not given"; goto bad;
+	}
+	if (h->version & CH_Q8) {   /* packed: unpacked into floats of its own */
+		float *f = malloc(n * 4 + 1);
+		if (!f || q8_unpack_units(m, moe, un, nu, (const signed char *)(b + at), f)) { free(f); *why = "not finite"; goto bad; }
+		*out = *h; *nun = nu;
+		if (sig) memcpy(sig, b + len - CH_SIG, CH_SIG);
+		free(b);
+		return f;
 	}
 	float *dl = (float *)(b + at);
 	for (size_t j = 0; j < n; j++) if (!isfinite(dl[j])) { *why = "not finite"; goto bad; }
@@ -991,6 +1112,8 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	size_t np = m ? tr_n_params(m) : 0;
 	pend *ps = NULL;
 	float *base = NULL, *sum = NULL, *use = NULL, *keep = NULL;
+	signed char *qb = NULL;   /* the block's floats, packed */
+	size_t ql = 0;
 	int64_t *at = NULL;
 	uint32_t *skip = NULL, *un = NULL, *ub = NULL, *um = NULL, *bu = NULL;   /* a delta's, the best's, the merge's, the block's */
 	unsigned char (*commits)[32] = NULL;
@@ -1078,6 +1201,9 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 				for (size_t j = 0; j < len; j++) sum[w + j] = sum[off + j] / (float)cnt[u];
 				um[nm++] = (uint32_t)u; w += len;
 			}
+			/* the mean as the block would carry it: packed, and its loss on what that unpacks to */
+			if (!(qb = malloc(q8_units_len(m, moe, um, nm) + 1)) || q8_pack_units(m, moe, um, nm, sum, qb) ||
+			    q8_unpack_units(m, moe, um, nm, qb, sum)) goto out;
 			apply(m, moe, um, nm, p, base, sum);
 			double ml = eval_loss(m, &d, at, c.p.eval_windows, T);
 			apply(m, moe, um, nm, p, base, NULL);
@@ -1087,12 +1213,19 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 		}
 		for (int i = 0; i < k; i++)
 			if (ps[i].c.state == CH_PASSED && (use == sum || i == best)) ps[i].c.state = CH_MERGED;
+		/* packed for the block. Packing what was unpacked gives the same floats (chain.h), so the
+		   best alone stays its trainer's floats; unpacked again anyway, so the model is the block */
+		ql = q8_units_len(m, moe, bu, nb);
+		signed char *q2 = realloc(qb, ql + 1);
+		if (!q2) goto out;
+		qb = q2;
+		if (q8_pack_units(m, moe, bu, nb, use, qb) || q8_unpack_units(m, moe, bu, nb, qb, use)) goto out;
 		nd = apply(m, moe, bu, nb, p, base, use);
 	}
 
 	ch_bhead bh;
 	memset(&bh, 0, sizeof bh);
-	memcpy(bh.magic, "HKBK", 4); bh.version = moe ? CH_UNITS : CH_VERSION;
+	memcpy(bh.magic, "HKBK", 4); bh.version = (moe ? CH_UNITS : CH_VERSION) | CH_Q8;
 	bh.height = height + 1;
 	memcpy(bh.parent, parent, 32); memcpy(bh.seed, seed, 32);
 	bh.difficulty = diff; bh.parent_loss = pl; bh.new_loss = nl;
@@ -1102,8 +1235,8 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	for (int i = 0; i < k; i++) { cs[i] = ps[i].c; bh.nmerged += cs[i].state == CH_MERGED; }
 	uint32_t nbu = (uint32_t)nb;
 	part bp[5] = { { &bh, sizeof bh }, { cs, (size_t)k * sizeof *cs }, { &nbu, moe ? 4 : 0 }, { bu, moe ? (size_t)nb * 4 : 0 },
-	               { use, nd * sizeof(float) } };
-	sha256(use ? (const void *)use : "", nd * sizeof(float), bh.body);
+	               { qb, nd ? ql : 0 } };
+	sha256(nd ? (const void *)qb : "", nd ? ql : 0, bh.body);
 	model_hash(m, bh.model);
 	unsigned char bhash[32];   /* the head part's: the floats are in it by their hash */
 	sha256_ctx hc; sha256_init(&hc);
@@ -1137,7 +1270,7 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	rc = 0;
 out:
 	if (dd) closedir(dd);
-	free(ps); free(base); free(sum); free(keep); free(at); free(skip); free(commits); free(blob);
+	free(ps); free(base); free(sum); free(keep); free(qb); free(at); free(skip); free(commits); free(blob);
 	free(un); free(ub); free(um); free(cnt); free(ck); free(br);
 	tr_free(m); ids_close(&d);
 	return rc;
@@ -1379,7 +1512,7 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 		if (access(path, F_OK) != 0) break;
 		h++;
 		unsigned char *b; ch_bhead *hd; ch_contrib *cs; const float *dl = NULL; const uint32_t *bu; uint32_t nb; unsigned char bhash[32], mh[32];
-		if (read_block(path, moe, &b, &hd, &cs, &bu, &nb, mode == JOIN ? NULL : &dl, bhash)) goto out;
+		if (read_block_at(path, moe, &b, &hd, &cs, &bu, &nb, mode == JOIN ? NULL : &dl, bhash, NULL, m)) goto out;
 		static const uint32_t whole = 0;   /* a dense block's one unit, when it carries a delta */
 		if (!moe) { bu = &whole; nb = hd->n ? 1 : 0; }
 		uint32_t *skip = malloc((size_t)hd->ncontrib * sizeof *skip + 1);
@@ -1439,7 +1572,7 @@ int ch_head_part(const char *dir, uint64_t h, unsigned char **out, size_t *len) 
 	char path[PATHN];
 	unsigned char *b; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
 	if (ch_load_config(dir, &c) || block_path(dir, h, path) ||
-	    read_block_at(path, c.p.experts > 0, &b, &hd, &cs, &bu, &nb, NULL, hash, len)) return -1;
+	    read_block_at(path, c.p.experts > 0, &b, &hd, &cs, &bu, &nb, NULL, hash, len, NULL)) return -1;
 	*out = b;
 	return 0;
 }
@@ -1479,7 +1612,7 @@ int ch_prune(const char *dir, uint64_t keep, int quiet) {
 		size_t hl;
 		struct stat st;
 		if (block_path(dir, h, path) || stat(path, &st) != 0 ||
-		    read_block_at(path, c.p.experts > 0, &b, &hd, &cs, &bu, &nb, NULL, hash, &hl)) return -1;
+		    read_block_at(path, c.p.experts > 0, &b, &hd, &cs, &bu, &nb, NULL, hash, &hl, NULL)) return -1;
 		free(b);
 		if ((size_t)st.st_size == hl) continue;
 		if (truncate(path, (off_t)hl) != 0) { perror(path); return -1; }
@@ -1570,9 +1703,12 @@ int ch_status_json(const char *dir, FILE *out, int last) {
 		unsigned char *buf; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
 		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) return -1;
 		sha256_hex(hash, hx);
+		struct stat bst;   /* the floats' bytes: packed ones are what the file holds past its head part */
+		size_t hl = head_len(hd, c.p.experts > 0, nb);
+		unsigned long long bytes = !(hd->version & CH_Q8) ? hd->n * 4 : stat(path, &bst) == 0 && (size_t)bst.st_size > hl ? (unsigned long long)bst.st_size - hl : 0;
 		fprintf(out, "%s{\"height\":%llu,\"hash\":\"%s\",\"kind\":\"%s\",\"difficulty\":%.9g,\"parent_loss\":%.6f,\"loss\":%.6f,\"bytes\":%llu,\"trainers\":[",
 		        b == height ? "" : ",", (unsigned long long)b, hx, c.p.experts ? trunk_round(&c.p, b) ? "trunk" : "expert" : "dense",
-		        hd->difficulty, hd->parent_loss, hd->new_loss, (unsigned long long)(hd->n * 4));
+		        hd->difficulty, hd->parent_loss, hd->new_loss, bytes);
 		for (uint32_t i = 0, w = 0; i < hd->ncontrib; i++) {   /* names are a-z A-Z 0-9 - _ . only when name_ok: anything else is left out */
 			if (!memchr(cs[i].trainer, 0, CH_NAME) || !name_ok(cs[i].trainer)) continue;
 			char kx[65];

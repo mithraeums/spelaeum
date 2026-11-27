@@ -66,7 +66,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/web" "$stage/hako"
 cp -R "$here/Makefile" "$here/cli" "$here/src" "$here/deploy" "$stage/"
-cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$stage/web/"
+cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$stage/web/"
 cp -R "$hako/src" "$hako/include" "$stage/hako/"
 rm -f "$stage"/src/*.o "$stage"/hako/src/*.o
 tar -C "$stage" -czf - . | on_box 'rm -rf /tmp/spelaeum && mkdir -p /tmp/spelaeum && tar -C /tmp/spelaeum -xzf -'
@@ -84,7 +84,7 @@ sudo install -d /usr/local/lib/spelaeum
 sudo install -m 755 deploy/after.sh /usr/local/lib/spelaeum/after.sh
 sudo install -m 644 deploy/spelaeum.service /etc/systemd/system/spelaeum.service
 sudo install -d /var/www/spelaeum /etc/caddy/sites
-sudo install -m 644 web/index.html web/worker.js web/trainer.js web/wasi.js web/gpu.js web/spel.wasm web/icon.svg /var/www/spelaeum/
+sudo install -m 644 web/index.html web/worker.js web/trainer.js web/wasi.js web/gpu.js web/spel.wasm web/icon.svg web/og.png web/apple-touch-icon.png /var/www/spelaeum/
 sudo install -m 644 deploy/spelaeum.caddy /etc/caddy/sites/spelaeum.caddy
 # the relay owns /etc/caddy/Caddyfile; it imports the sites folder (hako-studio relay/deploy/Caddyfile)
 grep -q "^import /etc/caddy/sites/\*.caddy" /etc/caddy/Caddyfile || sudo sed -i "1i import /etc/caddy/sites/*.caddy" /etc/caddy/Caddyfile

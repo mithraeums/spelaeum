@@ -49,7 +49,14 @@
  * version 2: a unit list after the head (and the block's contributions),
  * uint32 nunits then uint32 unit[nunits] in increasing order, then the floats
  * unit by unit; n counts the floats carried. A block's units are the union of
- * its merged trainers' units, each unit the mean of the deltas that carry it. */
+ * its merged trainers' units, each unit the mean of the deltas that carry it.
+ *
+ * Packed floats (version | CH_Q8, every delta and block this build writes): the floats
+ * go as int8, unit by unit, a power-of-two scale for each CH_Q8_GROUP of a unit's floats. First one int8
+ * exponent e a group, then one int8 q a float, q in -127..127; the float is q x 2^e,
+ * exact on every machine, and packing what unpacking made gives the same floats back,
+ * so a block of one delta is that delta as its trainer sent it. About 4x smaller than
+ * the floats; blocks and deltas of plain floats (no CH_Q8) still read. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -58,6 +65,8 @@
 #define CH_UNITS 2           /* delta and block version on an expert chain: a unit list before the floats */
 #define CH_NAME 32          /* trainer name bytes, NUL included */
 #define CH_SIG 64            /* the signature that trails a delta */
+#define CH_Q8 0x100          /* a version flag: the floats packed as int8 (above) */
+#define CH_Q8_GROUP 64       /* floats that share one exponent */
 
 typedef struct {
 	int shards;              /* the training tokens cut into this many equal shards */
@@ -110,6 +119,13 @@ typedef struct {
 	unsigned char key[32], sig[CH_SIG];
 } ch_contrib;
 
+/* Packed floats: the bytes n floats take, and n floats out of them. ch_q8_unpack
+ * returns 0, or -1 when they are not ones this writes (a q of -128, a float that
+ * would not be finite). */
+size_t ch_q8_len(size_t n);
+int ch_q8_pack(const float *x, size_t n, signed char *dst);   /* 0; -1 for a float not finite */
+int ch_q8_unpack(const signed char *src, size_t n, float *dst);
+
 /* A trainer's key: the secret seed and the public key it makes. */
 typedef struct { unsigned char seed[32], pk[32]; } ch_key;
 void ch_key_from(const unsigned char seed[32], ch_key *k);
@@ -142,6 +158,12 @@ double ch_retarget(double d, int ncontrib, int npassed, int rule);
  * for tests, a chain's switch from rule 1 to rule 2 at block `at` */
 int ch_rule(const unsigned char genesis[32], uint64_t height);
 void ch_rule_switch(const unsigned char genesis[32], uint64_t at);
+
+/* The lr a job for block `height` trains at: the chain's, but the first chain had outgrown its
+ * 1e-3 (on block 59 a warm trainer's job cut the loss 0.010 at 1e-3 and 0.040 at 3e-4, a second
+ * job 0.037 against a loss 0.036 worse), so from block 71 it trains at three tenths of it.
+ * Nothing checks the lr, the seal judges the loss, so this moves no rule */
+float ch_lr(const ch_config *c, uint64_t height);
 
 /* Train one job on the tip as key, labelled trainer; writes pending/<commit>.dlt, signed,
  * and its hex to commit_hex. */

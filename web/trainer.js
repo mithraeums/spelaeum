@@ -129,14 +129,20 @@ export class Trainer {
 				let part;
 				try { part = await rd.read(); } catch (e) { e.status = e.status || 599; throw e; }   /* the network's fault, not the disk's */
 				if (part.done) break;
-				h.write(part.value, { at });
+				/* a full store (a private window's is a few hundred MB) writes short, and quietly in some
+				   browsers: the file was then cut off and failed its hash at start */
+				if (h.write(part.value, { at }) !== part.value.length) throw Object.assign(new Error('this browser\'s storage is full'), { name: 'QuotaExceededError' });
 				at += part.value.length;
 			}
 			h.flush();
 			const ok = await (await this.store.getFileHandle(name + '.ok', { create: true })).createSyncAccessHandle();
 			const t = new TextEncoder().encode(String(at));
 			ok.truncate(0); ok.write(t, { at: 0 }); ok.flush(); ok.close();
-		} catch (e) { h.close(); throw e; }
+		} catch (e) {
+			h.close();
+			if (!e.status) { try { await this.store.removeEntry(name); } catch {} }   /* the part written goes, not left to fill the store */
+			throw e;
+		}
 		return h;
 	}
 	// the response for a big file: the mirror's, else the coordinator's
@@ -190,13 +196,17 @@ export class Trainer {
 		if (!this.fs.has('chain.cfg')) { this.on('fetch', { name: 'chain.cfg', from: 'coordinator' }); this.fs.write('chain.cfg', await this.get('chain.cfg')); }
 		const g = /^genesis ([0-9a-f]{64})$/m.exec(new TextDecoder().decode(this.fs.read('chain.cfg')));
 		this.cache = g && typeof caches !== 'undefined' ? `spelaeum-${g[1]}` : null;
-		if (g && this.store === undefined && (this.store = await openStore(`spelaeum-${g[1]}`))) this.on('log', 'the big files are kept in this browser\'s storage and read in place\n');
+		if (g && this.store === undefined && (this.store = await openStore(`spelaeum-${g[1]}`))) {
+			this.on('log', 'the big files are kept in this browser\'s storage and read in place\n');
+			await this.sweep();
+		}
 		if (this.store && this.cache) {   /* the disk holds them now: an earlier version's cached copies go */
 			try { for (const k of await caches.keys()) if (k.startsWith('spelaeum-')) await caches.delete(k); } catch {}
 			this.cache = null;
 		}
 		for (const f of ['genesis.mlf2', 'ids.bin']) if (!this.fs.has(f)) await this.putBig(f, f);
 		if (!this.fs.has('genesis.opt')) { try { await this.putBig('genesis.opt', 'genesis.opt'); } catch (e) { if (e.status !== 404) throw e; } }
+		await this.loadOpt();
 		try { await this.spel('start', '/c'); } catch (e) { await this.forget(); throw e; }
 		for (let tries = 0; ; tries++) {
 			if (tries) t = await this.tip();
@@ -259,12 +269,49 @@ export class Trainer {
 			this.on('device', { name: null });
 			hex = await this.spel('train', '/c', this.name, this.seed);
 		}
+		await this.keepOpt();
 		const path = `pending/${hex}.dlt`, body = this.fs.read(path);
 		const r = await fetch(`${this.url}/submit`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
 		const said = (await r.text()).trim();
 		this.fs.remove(path);
 		this.on(r.ok ? 'sent' : 'refused', { height: t.height, hex, said });
 		return t;
+	}
+
+	// what earlier visits left: their blocks (a visit starts again from the mirror's snapshot, so
+	// they are not read again, and up to 8 whole ones were left each time) and other chains' folders.
+	// The data, genesis and this trainer's optimizer stay (another name's goes). A file another tab has open is left to that tab
+	async sweep() {
+		const own = `trainers_${this.name}.opt`, kept = (n) => ['ids.bin', 'genesis.mlf2', 'genesis.opt', own].some((k) => n === k || n === k + '.ok');
+		let freed = 0, n = 0;
+		try {
+			for await (const [name, h] of this.store.entries()) {
+				if (kept(name)) continue;
+				try { if (h.kind === 'file') freed += (await h.getFile()).size; await this.store.removeEntry(name, { recursive: true }); n++; } catch {}
+			}
+			const root = typeof navigator !== 'undefined' && navigator.storage && navigator.storage.getDirectory ? await navigator.storage.getDirectory() : null;
+			if (root) for await (const [name] of root.entries()) {
+				if (name.startsWith('spelaeum-') && name !== this.store.name) { try { await root.removeEntry(name, { recursive: true }); n++; } catch {} }
+			}
+		} catch {}
+		if (n) this.on('log', `an earlier visit's ${n} leftover file${n === 1 ? '' : 's'} cleared from this browser's storage (${(freed / 1e6).toFixed(0)} MB)\n`);
+	}
+
+	// its own optimizer, kept by an earlier visit, into the copy (in memory: a job rewrites it)
+	async loadOpt() {
+		const path = `trainers/${this.name}.opt`;
+		if (!this.store || this.fs.has(path)) return;
+		try {
+			const h = await this.fromDisk(path);
+			if (h) { const b = new Uint8Array(h.getSize()); h.read(b, { at: 0 }); h.close(); this.fs.write(path, b); }
+		} catch {}
+	}
+	// the optimizer a job leaves, kept on disk for the next visit (a cold one's first jobs make the
+	// loss worse): its .ok goes first and comes back last, so a tab closed mid-write leaves none
+	async keepOpt() {
+		const path = `trainers/${this.name}.opt`, b = this.store ? this.fs.read(path) : null;
+		if (!b) return;
+		try { (await this.toDisk(path, new Response(b))).close(); } catch (e) { this.on('log', `could not keep the optimizer on disk (${e.name || e})\n`); }
 	}
 
 	async publicKey() { return this.pk || (this.pk = await this.spel('key', this.seed)); }

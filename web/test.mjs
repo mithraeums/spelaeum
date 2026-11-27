@@ -147,5 +147,92 @@ ck(/0 deltas taken from trainers' checks/.test(sealed) && !/barred/.test(sealed)
 	ck(t.gpu.failed && evs.some(([e, d]) => e === 'device' && d.name === null) && evs.some(([e, d]) => e === 'log' && /GPU failed this job/.test(d)),
 	   'the GPU stays off for the session, and the page is told why');
 }
+// a tab keeps its optimizer on disk: a cold one's first jobs make the loss worse, and every visit
+// was cold. A job's optimizer is written whole with its .ok; one cut off mid-write is not read back
+{
+	const files = new Map();   /* OPFS as sync access handles see it */
+	const handle = (name) => ({
+		getSize: () => (files.get(name) || new Uint8Array(0)).length,
+		read: (b, { at }) => { const f = files.get(name) || new Uint8Array(0); b.set(f.subarray(at, at + b.length)); return Math.min(b.length, f.length - at); },
+		write: (b, { at }) => { const f = files.get(name) || new Uint8Array(0), g = new Uint8Array(Math.max(f.length, at + b.length)); g.set(f); g.set(b, at); files.set(name, g); return b.length; },
+		truncate: (n) => files.set(name, (files.get(name) || new Uint8Array(0)).slice(0, n)),
+		flush() {}, close() {},
+	});
+	const store = {
+		name: 'spelaeum-test',
+		async getFileHandle(name, o = {}) {
+			if (!files.has(name)) { if (!o.create) throw Object.assign(new Error(name), { name: 'NotFoundError' }); files.set(name, new Uint8Array(0)); }
+			return { createSyncAccessHandle: async () => handle(name), getFile: async () => ({ text: async () => new TextDecoder().decode(files.get(name)) }) };
+		},
+		async removeEntry(name) { if (!files.delete(name)) throw new Error(name); },
+		async *entries() { for (const name of [...files.keys()]) yield [name, { kind: 'file', getFile: async () => ({ size: files.get(name).length }) }]; },
+	};
+	const opt = Uint8Array.from({ length: 5000 }, (_, i) => (i * 7) & 255);
+	const t = new Trainer({ url: 'http://127.0.0.1:1', module: null, name: 'kept', seed: newSeed(), on: () => {} });
+	t.store = store;
+	t.sync = async () => ({ height: 3 });
+	t.spel = async (...a) => { t.fs.write('trainers/kept.opt', opt); t.fs.write(`pending/${'cd'.repeat(32)}.dlt`, new Uint8Array(4)); return 'cd'.repeat(32); };
+	const real = globalThis.fetch;
+	globalThis.fetch = async () => new Response('ok\n', { status: 200 });
+	try { await t.trainOnce(); } catch {}
+	globalThis.fetch = real;
+	ck(files.get('trainers_kept.opt')?.length === opt.length && new TextDecoder().decode(files.get('trainers_kept.opt.ok')) === String(opt.length),
+	   'a job\'s optimizer is kept on disk, with its .ok');
+	const back = new Trainer({ url: 'http://127.0.0.1:1', module: null, name: 'kept', seed: newSeed(), on: () => {} });
+	back.store = store;
+	await back.loadOpt();
+	const got = back.fs.read('trainers/kept.opt');
+	ck(got && got.length === opt.length && got.every((x, i) => x === opt[i]), 'the next visit trains from it, not cold');
+	files.delete('trainers_kept.opt.ok');
+	const torn = new Trainer({ url: 'http://127.0.0.1:1', module: null, name: 'kept', seed: newSeed(), on: () => {} });
+	torn.store = store;
+	await torn.loadOpt();
+	ck(!torn.fs.has('trainers/kept.opt'), 'one cut off mid-write (no .ok) is not read back');
+	// what earlier visits left: their blocks went whole into storage and stayed there, visit after visit
+	for (const n of ['blocks_000003.blk', 'blocks_000003.blk.ok', 'blocks_000004.blk', 'ids.bin', 'ids.bin.ok', 'genesis.mlf2', 'genesis.mlf2.ok', 'genesis.opt', 'genesis.opt.ok', 'trainers_old.opt', 'trainers_old.opt.ok'])
+		files.set(n, new Uint8Array(1000));
+	const logs = [];
+	torn.on = (e, d) => logs.push([e, d]);
+	await torn.sweep();
+	const left = [...files.keys()].sort().join(' ');
+	ck(left === 'genesis.mlf2 genesis.mlf2.ok genesis.opt genesis.opt.ok ids.bin ids.bin.ok trainers_kept.opt',
+	   `an earlier visit's blocks and an old name's optimizer are cleared, the data, genesis and its optimizer stay (${left})`);
+	ck(logs.some(([e, d]) => e === 'log' && /5 leftover files cleared .* \(0 MB\)/.test(d)), 'and the page is told');
+}
+// a private window's storage is a few hundred MB, under the data's size: writes past it came up
+// short without a word, ids.bin was cut off, and start failed its hash ("damaged") before a retry
+{
+	const files = new Map(), cap = 3000;
+	const store = {
+		name: 'spelaeum-small',
+		async getFileHandle(name, o = {}) {
+			if (!files.has(name)) { if (!o.create) throw new Error(name); files.set(name, new Uint8Array(0)); }
+			return {
+				createSyncAccessHandle: async () => ({
+					getSize: () => files.get(name).length,
+					write: (b, { at }) => {
+						const used = [...files.values()].reduce((n, f) => n + f.length, 0), room = Math.max(0, cap - used), k = Math.min(b.length, room);
+						const f = files.get(name), g = new Uint8Array(Math.max(f.length, at + k)); g.set(f); g.set(b.subarray(0, k), at); files.set(name, g); return k;
+					},
+					read: (b, { at }) => { const f = files.get(name) || new Uint8Array(0); b.set(f.subarray(at, at + b.length)); return Math.min(b.length, Math.max(0, f.length - at)); },
+					truncate: (n) => files.set(name, files.get(name).slice(0, n)), flush() {}, close() {},
+				}),
+			};
+		},
+		async removeEntry(name) { if (!files.delete(name)) throw new Error(name); },
+	};
+	const data = Uint8Array.from({ length: 5000 }, (_, i) => i & 255);
+	const logs = [];
+	const t = new Trainer({ url: 'http://127.0.0.1:1', module: null, name: 'small', seed: newSeed(), on: (e, d) => logs.push([e, d]) });
+	t.store = store;
+	t.fetchBig = async () => new Response(data);
+	t.getBig = async () => data;
+	let threw = null;
+	try { await t.putBig('ids.bin', 'ids.bin'); } catch (e) { threw = e; }
+	const got = t.fs.read('ids.bin');
+	ck(!threw && got && got.length === data.length && got.every((x, i) => x === data[i]), 'a store too small for the data: the whole file goes to memory, not a cut-off one to disk');
+	ck(t.store === null && !files.has('ids.bin') && !files.has('ids.bin.ok') && logs.some(([e, d]) => e === 'log' && /could not keep ids.bin on disk \(QuotaExceededError\): in memory instead/.test(d)),
+	   'the part written is removed, the store is left for the rest, and the page is told');
+}
 console.log(fails ? `test_web: ${fails} FAILED` : 'test_web: all passed');
 process.exit(fails ? 1 : 0);
