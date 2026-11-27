@@ -24,7 +24,7 @@
 
 A spelaeum is the cave a mithraeum is built in. This one is a way for many people to train one open model: the chain's owner provides the data, everyone else provides compute, and nobody adds data of their own.
 
-The first chain runs at [spelaeum.mithraeum.studio](https://spelaeum.mithraeum.studio): press start and the tab trains. It is a 14.65M-weight model from scratch on an open corpus of docs and permissively licensed code, 105M tokens; the blocks, the data and where every piece of the text comes from are on [Hugging Face](https://huggingface.co/datasets/mithraeum/spelaeum).
+The first chain runs at [spelaeum.mithraeum.studio](https://spelaeum.mithraeum.studio): press start and the tab trains. On a phone it can go on the home screen and run as its own app, and a reload mid-job picks up where it was. It is a 14.65M-weight model from scratch on an open corpus of docs and permissively licensed code, 105M tokens; the blocks, the data and where every piece of the text comes from are on [Hugging Face](https://huggingface.co/datasets/mithraeum/spelaeum).
 
 Each round, trainers train on the slices of the data they are dealt, and the jobs that make the model better go into the next block under the keys that did them. The work a trainer proves is useful work: a training job that made the model better.
 
@@ -52,6 +52,11 @@ Each round, trainers train on the slices of the data they are dealt, and the job
     <td align="center"><sub><b>credit</b>: work counted per key, graded Corax to Pater</sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <a href="https://huggingface.co/datasets/mithraeum/spelaeum/tree/main/progress"><picture><source media="(prefers-color-scheme: dark)" srcset="https://huggingface.co/datasets/mithraeum/spelaeum/resolve/main/progress/chart-night.svg"/><img src="https://huggingface.co/datasets/mithraeum/spelaeum/resolve/main/progress/chart.svg" alt="the first chain's loss, block by block, redrawn after every block" width="100%"/></picture></a><br/>
+  <sub>the first chain's loss, redrawn by the coordinator after every block. <a href="https://huggingface.co/datasets/mithraeum/spelaeum/blob/main/progress/samples.md">what the model writes</a> after each one, and <a href="https://huggingface.co/datasets/mithraeum/spelaeum/blob/main/progress/progress.csv">every block's numbers</a></sub>
+</p>
 
 ## How it works
 

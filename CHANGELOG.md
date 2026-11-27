@@ -11,13 +11,19 @@ All notable changes to Spelaeum (`spel`).
 - the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
 
 ### added
+- a progress page on Hugging Face, redrawn by the coordinator after every block (deploy/after.sh, in the dataset's progress/): progress.csv (every block's loss, perplexity, trainers, passed, merged, difficulty and the date it went up), chart.svg and chart-night.svg, and samples.md (the hako engine continues the same words the same way after each block, the starting model last); one commit a block, and a failed one leaves the mirror alone. The README and mithraeum.studio show the chart
+- spel progress DIR [--svg | --svg-night]: that CSV, or the chart, from the blocks' heads
+- the chain panel draws the loss block by block, every block from the progress page (the coordinator's last 64 until it has one)
+- a tab that was training when its page went down picks up again on its own (the console too if it was open), at most 3 times in 10 minutes
 - a banner, the page training a job, and screenshots of the page in the README
+- the page installs to a home screen (a manifest, 192 and 512 icons): it opens on its own like an app and trains while it is open; on start it asks the browser to keep its 540 MB copy instead of clearing it when space runs low
 - a preview card for links to the page (`og.png`), a home-screen icon, and the phone bar following the theme
 - `spel serve --per-address N` (16): deltas one address may send a round, the address kept only as a hash
 - a request has 10 seconds to send its headers and a round to finish; the trainer's curl gives up on a stalled download
 - a job the GPU fails trains on the CPU in the same round, and the console shows the GPU's whole error
 
 ### fixed
+- an iPhone tab was reloaded at the end of every job ("a problem occurred"), so it never sent one: the optimizer (118 MB on the first chain) was written into the page's memory with copies on the way. It goes straight to the browser's disk now, two files taking turns, the newer read in place and the one written marked whole last; at the end of a job Chrome's tab peaked 334 MB lower (1346 to 1012 MB) and sits 73 MB lower while training
 - a tab left every block it fetched in the browser's storage, up to 8 whole ones a visit, and a later visit never read them again: a visit now clears what earlier ones left (blocks, another name's optimizer, other chains' folders), keeping the data, genesis and its own optimizer
 - in a private window the data did not fit the browser's storage, its file was cut off without an error and the first start failed ("damaged") before a retry 30 s later: a short write now sends the file to memory at once
 - the join panel's commands were cut off in their narrow boxes: they wrap

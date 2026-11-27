@@ -12,7 +12,9 @@ const DIR = 3, REG = 4, CHR = 2;
 const ROOT = '/c';
 
 export class Fs {
-	constructor() { this.files = new Map(); this.dirs = new Set(['']); }
+	// spare: a disk file (a sync access handle) a path takes when the C makes it, so what it
+	// writes goes straight to disk and is never held in memory
+	constructor() { this.files = new Map(); this.dirs = new Set(['']); this.spare = new Map(); }
 	norm(p) {
 		const out = [];
 		for (const s of p.split('/')) {
@@ -41,7 +43,11 @@ export class Fs {
 	putDisk(p, disk) { this.set(p, { disk, size: disk.getSize() }); }
 	drop(p) { const f = this.files.get(p); if (f && f.disk) { try { f.disk.close(); } catch {} } }
 	remove(p) { p = this.norm(p); this.drop(p); this.files.delete(p); }
-	close() { for (const k of this.files.keys()) this.drop(k); this.files.clear(); }
+	close() {
+		for (const k of this.files.keys()) this.drop(k);
+		for (const h of this.spare.values()) { try { h.close(); } catch {} }
+		this.files.clear(); this.spare.clear();
+	}
 	list(dir) {
 		dir = this.norm(dir);
 		const pre = dir ? dir + '/' : '', names = new Map();
@@ -197,7 +203,9 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 				if (!f) {
 					if (!creat) return NOENT;
 					if (!fs.dirs.has(fs.parent(path))) return NOENT;
-					f = { data: new Uint8Array(0), size: 0 };
+					const sp = fs.spare.get(path);
+					if (sp) { fs.spare.delete(path); sp.truncate(0); f = { disk: sp, size: 0 }; }
+					else f = { data: new Uint8Array(0), size: 0 };
 					fs.files.set(path, f);
 				}
 				if (trunc) { if (f.disk) f.disk.truncate(0); f.size = 0; }

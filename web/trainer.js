@@ -80,6 +80,8 @@ export class Trainer {
 		if (this.cache) { try { await caches.delete(this.cache); } catch {} }
 		if (this.store) {
 			for (const k of [...this.fs.files.keys()]) if (this.fs.files.get(k).disk) this.fs.remove(k);
+			for (const h of this.fs.spare.values()) { try { h.close(); } catch {} }
+			this.fs.spare.clear(); this.optTo = null;
 			try { await (await navigator.storage.getDirectory()).removeEntry(this.store.name, { recursive: true }); } catch {}
 			this.store = null;
 		}
@@ -108,13 +110,19 @@ export class Trainer {
 		this.fs.write(path, await this.getBig(mpath, path));
 	}
 	// a file kept by an earlier visit, whole when its .ok names its size; null otherwise
-	async fromDisk(path) {
+	async fromDisk(path, quiet = false) {
 		const name = path.replace(/\//g, '_');
 		const ok = await this.store.getFileHandle(name + '.ok').then((f) => f.getFile()).then((f) => f.text());
 		const h = await (await this.store.getFileHandle(name)).createSyncAccessHandle();
-		if (h.getSize() === Number(ok)) { this.on('fetch', { name: path, from: 'cache' }); return h; }
+		if (h.getSize() === Number(ok)) { if (!quiet) this.on('fetch', { name: path, from: 'cache' }); return h; }
 		h.close();
 		return null;
+	}
+	// a file's .ok: its size, written last, so one cut off mid-write has none
+	async markOk(name, size) {
+		const ok = await (await this.store.getFileHandle(name + '.ok', { create: true })).createSyncAccessHandle();
+		const t = new TextEncoder().encode(String(size));
+		ok.truncate(0); ok.write(t, { at: 0 }); ok.flush(); ok.close();
 	}
 	// a download streamed to disk a piece at a time, then its .ok
 	async toDisk(path, r) {
@@ -135,9 +143,7 @@ export class Trainer {
 				at += part.value.length;
 			}
 			h.flush();
-			const ok = await (await this.store.getFileHandle(name + '.ok', { create: true })).createSyncAccessHandle();
-			const t = new TextEncoder().encode(String(at));
-			ok.truncate(0); ok.write(t, { at: 0 }); ok.flush(); ok.close();
+			await this.markOk(name, at);
 		} catch (e) {
 			h.close();
 			if (!e.status) { try { await this.store.removeEntry(name); } catch {} }   /* the part written goes, not left to fill the store */
@@ -206,7 +212,6 @@ export class Trainer {
 		}
 		for (const f of ['genesis.mlf2', 'ids.bin']) if (!this.fs.has(f)) await this.putBig(f, f);
 		if (!this.fs.has('genesis.opt')) { try { await this.putBig('genesis.opt', 'genesis.opt'); } catch (e) { if (e.status !== 404) throw e; } }
-		await this.loadOpt();
 		try { await this.spel('start', '/c'); } catch (e) { await this.forget(); throw e; }
 		for (let tries = 0; ; tries++) {
 			if (tries) t = await this.tip();
@@ -260,6 +265,7 @@ export class Trainer {
 		const t = await this.sync();
 		this.on('job', { height: t.height });
 		let hex;
+		await this.readyOpt();
 		try { hex = await this.spel('train', '/c', this.name, this.seed); } catch (e) {
 			if (!this.onGpu) throw e;
 			/* a GPU that fails a job (a driver, a limit this one has) is left off for the session, and the
@@ -267,6 +273,7 @@ export class Trainer {
 			this.gpu.failed = this.gpu.failed || String(e.message || e);
 			this.on('log', `the GPU failed this job (${this.gpu.failed}); it trains on the CPU from here on\n`);
 			this.on('device', { name: null });
+			await this.readyOpt();
 			hex = await this.spel('train', '/c', this.name, this.seed);
 		}
 		await this.keepOpt();
@@ -282,7 +289,7 @@ export class Trainer {
 	// they are not read again, and up to 8 whole ones were left each time) and other chains' folders.
 	// The data, genesis and this trainer's optimizer stay (another name's goes). A file another tab has open is left to that tab
 	async sweep() {
-		const own = `trainers_${this.name}.opt`, kept = (n) => ['ids.bin', 'genesis.mlf2', 'genesis.opt', own].some((k) => n === k || n === k + '.ok');
+		const kept = (n) => ['ids.bin', 'genesis.mlf2', 'genesis.opt', ...this.optNames()].some((k) => n === k || n === k + '.ok');
 		let freed = 0, n = 0;
 		try {
 			for await (const [name, h] of this.store.entries()) {
@@ -294,24 +301,52 @@ export class Trainer {
 				if (name.startsWith('spelaeum-') && name !== this.store.name) { try { await root.removeEntry(name, { recursive: true }); n++; } catch {} }
 			}
 		} catch {}
-		if (n) this.on('log', `an earlier visit's ${n} leftover file${n === 1 ? '' : 's'} cleared from this browser's storage (${(freed / 1e6).toFixed(0)} MB)\n`);
+		if (n) this.on('log', `an earlier visit's ${n} leftover file${n === 1 ? '' : 's'} cleared from this browser's storage (${freed < 1e6 ? 'under 1' : (freed / 1e6).toFixed(0)} MB)\n`);
 	}
 
-	// its own optimizer, kept by an earlier visit, into the copy (in memory: a job rewrites it)
-	async loadOpt() {
-		const path = `trainers/${this.name}.opt`;
-		if (!this.store || this.fs.has(path)) return;
+	// its own optimizer on disk, two files taking turns: a job reads the newer in place and writes
+	// the other straight to disk, so the optimizer (118 MB on the first chain, twice the weights) is
+	// never held in memory, where it was the phone tab's last straw at the end of a job. The one
+	// written gets its .ok last, so a tab closed mid-write leaves the older whole. Newer = the
+	// higher step in its header. With no disk it stays in memory, as the C leaves it
+	optNames() { const a = `trainers_${this.name}.opt`; return [a, a + '.b']; }
+	async readyOpt() {
+		const path = `trainers/${this.name}.opt`, part = path + '.part', [a, b] = this.optNames();
+		for (const h of this.fs.spare.values()) { try { h.close(); } catch {} }
+		this.fs.spare.clear(); this.optTo = null;
+		if (this.fs.has(part)) this.fs.remove(part);   /* a job that stopped mid-write: its handle goes */
+		if (!this.store) return;
 		try {
-			const h = await this.fromDisk(path);
-			if (h) { const b = new Uint8Array(h.getSize()); h.read(b, { at: 0 }); h.close(); this.fs.write(path, b); }
-		} catch {}
+			let cur = this.fs.files.get(path);
+			if (!cur) {
+				let best = null;
+				for (const n of [a, b]) {
+					let h = null;
+					try { h = await this.fromDisk(n, true); } catch {}
+					if (!h) continue;
+					const head = new Uint8Array(32), v = new DataView(head.buffer);
+					const step = h.read(head, { at: 0 }) === 32 ? v.getBigInt64(24, true) : -1n;
+					if (!best || step > best.step) { if (best) best.h.close(); best = { n, h, step }; } else h.close();
+				}
+				if (best) { this.fs.putDisk(path, best.h); cur = this.fs.files.get(path); cur.opfs = best.n; }
+			}
+			if (cur && !cur.disk) return;
+			const to = cur && cur.opfs === a ? b : a;
+			try { await this.store.removeEntry(to + '.ok'); } catch {}
+			const h = await (await this.store.getFileHandle(to, { create: true })).createSyncAccessHandle();
+			this.fs.spare.set(part, h);
+			this.optTo = { name: to, h };
+		} catch (e) { this.on('log', `could not keep the optimizer on disk (${e.name || e}): in memory instead\n`); }
 	}
-	// the optimizer a job leaves, kept on disk for the next visit (a cold one's first jobs make the
-	// loss worse): its .ok goes first and comes back last, so a tab closed mid-write leaves none
+	// after a job: the file it wrote is whole, so it gets its .ok and is the newer from here on
 	async keepOpt() {
-		const path = `trainers/${this.name}.opt`, b = this.store ? this.fs.read(path) : null;
-		if (!b) return;
-		try { (await this.toDisk(path, new Response(b))).close(); } catch (e) { this.on('log', `could not keep the optimizer on disk (${e.name || e})\n`); }
+		const path = `trainers/${this.name}.opt`, to = this.optTo, f = this.fs.files.get(path);
+		this.optTo = null;
+		for (const h of this.fs.spare.values()) { try { h.close(); } catch {} }   /* not taken: the job wrote none */
+		this.fs.spare.clear();
+		if (!to || !f || f.disk !== to.h) return;
+		try { f.opfs = to.name; to.h.flush(); await this.markOk(to.name, f.size); }
+		catch (e) { this.on('log', `could not keep the optimizer on disk (${e.name || e})\n`); }
 	}
 
 	async publicKey() { return this.pk || (this.pk = await this.spel('key', this.seed)); }

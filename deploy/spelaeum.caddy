@@ -3,7 +3,7 @@
 # Caddy keeps no access log: no IPs at rest.
 spelaeum.mithraeum.studio {
 	header -Server
-	@page path / /index.html /worker.js /trainer.js /wasi.js /gpu.js /spel.wasm /icon.svg /og.png /apple-touch-icon.png
+	@page path / /index.html /worker.js /trainer.js /wasi.js /gpu.js /spel.wasm /icon.svg /og.png /apple-touch-icon.png /manifest.json /icon-192.png /icon-512.png
 	handle @page {
 		root * /var/www/spelaeum
 		header Cache-Control "no-cache"

@@ -66,8 +66,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/web" "$stage/hako"
 cp -R "$here/Makefile" "$here/cli" "$here/src" "$here/deploy" "$stage/"
-cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$stage/web/"
-cp -R "$hako/src" "$hako/include" "$stage/hako/"
+cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/web/"
+cp -R "$hako/src" "$hako/include" "$hako/cli" "$hako/Makefile" "$stage/hako/"
 rm -f "$stage"/src/*.o "$stage"/hako/src/*.o
 tar -C "$stage" -czf - . | on_box 'rm -rf /tmp/spelaeum && mkdir -p /tmp/spelaeum && tar -C /tmp/spelaeum -xzf -'
 on_box 'set -e
@@ -76,15 +76,17 @@ command -v cc >/dev/null || { sudo apt-get update -q && sudo apt-get install -y 
 command -v curl >/dev/null || sudo apt-get install -y -q curl
 python3 -c "import venv, ensurepip" 2>/dev/null || sudo apt-get install -y -q python3-venv
 make spel HAKO=hako
+make -C hako hakm >/dev/null   # the engine, for the samples on the progress page (after.sh)
 id spelaeum >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin spelaeum
 sudo install -d -o spelaeum -g spelaeum -m 750 /var/lib/spelaeum
 [ -x /var/lib/spelaeum/venv/bin/hf ] || { sudo -u spelaeum python3 -m venv /var/lib/spelaeum/venv && sudo -u spelaeum /var/lib/spelaeum/venv/bin/pip install -q huggingface_hub; }
 sudo install -m 755 spel /usr/local/bin/spel
 sudo install -d /usr/local/lib/spelaeum
 sudo install -m 755 deploy/after.sh /usr/local/lib/spelaeum/after.sh
+sudo install -m 755 hako/hakm /usr/local/lib/spelaeum/hakm
 sudo install -m 644 deploy/spelaeum.service /etc/systemd/system/spelaeum.service
 sudo install -d /var/www/spelaeum /etc/caddy/sites
-sudo install -m 644 web/index.html web/worker.js web/trainer.js web/wasi.js web/gpu.js web/spel.wasm web/icon.svg web/og.png web/apple-touch-icon.png /var/www/spelaeum/
+sudo install -m 644 web/index.html web/worker.js web/trainer.js web/wasi.js web/gpu.js web/spel.wasm web/icon.svg web/og.png web/apple-touch-icon.png web/manifest.json web/icon-192.png web/icon-512.png /var/www/spelaeum/
 sudo install -m 644 deploy/spelaeum.caddy /etc/caddy/sites/spelaeum.caddy
 # the relay owns /etc/caddy/Caddyfile; it imports the sites folder (hako-studio relay/deploy/Caddyfile)
 grep -q "^import /etc/caddy/sites/\*.caddy" /etc/caddy/Caddyfile || sudo sed -i "1i import /etc/caddy/sites/*.caddy" /etc/caddy/Caddyfile

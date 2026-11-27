@@ -43,6 +43,7 @@ test: $(B)/test_keys $(B)/test_chain $(B)/test_net spel werror-check
 	@$(B)/test_keys && $(B)/test_chain && $(B)/test_net
 	@[ -x $(HAKO)/hakm-train ] || $(MAKE) -C $(HAKO) hakm-train
 	@HAKO=$(HAKO) sh tests/test_after.sh
+	@sh tests/test_page.sh
 
 werror-check:
 	@for f in src/*.c cli/*.c tests/*.c web/*.c; do $(CC) -O2 $(FLAGS) -Werror -c $$f -o /dev/null || exit 1; done; \

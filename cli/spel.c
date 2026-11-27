@@ -71,6 +71,8 @@ static void usage(void) {
 		"       spel close  DIR             close the round (DIR/round) for trainers to check\n"
 		"       spel verify DIR [--full]    replay from genesis (--full re-runs every loss check)\n"
 		"       spel status DIR\n"
+		"       spel progress DIR [--svg | --svg-night]  the model's loss block by block, from the heads: a CSV,\n"
+		"                                        or a chart of it (paper or night)\n"
 		"       spel prune  DIR [--keep N (64)]  cut the floats off every block but the last N: heads stay,\n"
 		"                                        the chain still links and trainers still join; verify needs them\n"
 		"       spel key    [--key FILE]    print this machine's public key, making the key first if need be\n"
@@ -160,7 +162,7 @@ int main(int argc, char **argv) {
 	int first = 3;
 	if (!strcmp(cmd, "mirror")) { if (argc < 4) { usage(); return 2; } out = argv[3]; first = 4; }
 	ch_params p = { 64, 200, 8, 3e-4f, 32, 0.002, 4096, 0, 0 };
-	int full = 0, niceness = 19, loop = 0, port = NET_PORT, round_s = 600;
+	int full = 0, niceness = 19, loop = 0, port = NET_PORT, round_s = 600, progress_svg = 0;
 	long keep = 64;
 	for (int i = first; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -195,6 +197,8 @@ int main(int argc, char **argv) {
 		else if (!strcmp(a, "--cpu")) tr_use_gpu(0);
 		else if (OPT("--nice")) niceness = atoi(v);
 		else if (!strcmp(a, "--full")) full = 1;
+		else if (!strcmp(a, "--svg")) progress_svg = 1;
+		else if (!strcmp(a, "--svg-night")) progress_svg = 2;
 		else if (OPT("--keep")) keep = atol(v);
 		else { usage(); return 2; }
 		#undef OPT
@@ -277,6 +281,7 @@ int main(int argc, char **argv) {
 		if (keep < 0) { usage(); return 2; }
 		return ch_prune(dir, (uint64_t)keep, 0) ? 1 : 0;
 	}
+	if (!strcmp(cmd, "progress")) return ch_progress(dir, stdout, progress_svg) ? 1 : 0;
 	if (!strcmp(cmd, "status")) {
 		ch_config c; uint64_t h; unsigned char hash[32];
 		if (ch_load_config(dir, &c) || ch_tip(dir, &h, hash)) return 1;

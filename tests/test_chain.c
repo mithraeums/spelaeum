@@ -411,6 +411,22 @@ int main(void) {
 	ck(bh.difficulty == ch_retarget(p.difficulty, 2, 2, 1) && bh.difficulty != ch_retarget(p.difficulty, 2, 2, 2),
 	   "block 2's difficulty retargets from block 1 under rule 1, before the switch");
 	ck(ch_verify(DIRP, 1) == 0, "two blocks replay with every loss reproduced");
+	{	/* the progress page's numbers, read back from the heads */
+		FILE *f = tmpfile();
+		char all[4096] = { 0 }, want[128];
+		ck(f && ch_progress(DIRP, f, 0) == 0, "progress writes a CSV");
+		if (f) { rewind(f); all[fread(all, 1, sizeof all - 1, f)] = 0; fclose(f); }
+		snprintf(want, sizeof want, "\n2,%.6f,%.2f,2,1,1,%.9g\n", bh.new_loss, exp(bh.new_loss), bh.difficulty);
+		ck(!strncmp(all, "height,loss,perplexity,trainers,passed,merged,difficulty\n0,", 59) && strstr(all, "\n1,") && strstr(all, want),
+		   "one row a block from 0, block 2 with its loss, 2 trainers, 1 passed and merged");
+		f = tmpfile();
+		ck(f && ch_progress(DIRP, f, 2) == 0, "and a chart");
+		if (f) { rewind(f); all[fread(all, 1, sizeof all - 1, f)] = 0; fclose(f); }
+		const char *pl = strstr(all, "points=\"");
+		int pts = 0;
+		for (const char *q = pl ? pl + 8 : ""; *q && *q != '"'; q++) pts += *q == ',';
+		ck(!strncmp(all, "<svg", 4) && strstr(all, "block 2 ") && strstr(all, "#0a0a09") && pts == 3, "night, to block 2, a point a block");
+	}
 
 	/* the optimizer each trainer carries: genesis's for a first job, its own after */
 	{

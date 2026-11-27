@@ -203,6 +203,10 @@ int ch_submit(const char *dir, const char *file, char hex[65], const char **why)
  * <= 0) newest first with each one's trainers. */
 #include <stdio.h>
 int ch_status_json(const char *dir, FILE *out, int last);
+/* The chain's progress from block 0 to the tip, read from the blocks' heads: a CSV, oldest first
+ * (height,loss,perplexity,trainers,passed,merged,difficulty), or with svg 1 or 2 a chart of it
+ * (paper or night): each block's loss a dot, the last 8 blocks' mean the line. 0, or -1 */
+int ch_progress(const char *dir, FILE *out, int svg);
 
 /* Checks: a coordinator closes the round (ch_close), trainers check each other's
  * deltas (ch_check) and sign what they found (a verdict), and the seal takes a

@@ -7,6 +7,8 @@
 <meta name="description" content="One open model, trained by many machines in rounds. Press start and this tab trains it.">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.json">
+<meta name="apple-mobile-web-app-title" content="Spelaeum">
 <link rel="canonical" href="https://spelaeum.mithraeum.studio/">
 <meta name="theme-color" content="#ece7da" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0a0a09" media="(prefers-color-scheme: dark)">
@@ -92,6 +94,7 @@ p{margin:0;max-width:62ch}
 .blk.trunk::before{background:var(--bright)}
 .blk.held .m,.blk.held .p{color:var(--dim)}
 .blk .h{color:var(--bright);font-weight:600} .blk .k{color:var(--dim);font-size:12px} .blk .p{text-align:right;color:var(--bright)} .blk .m{min-width:0}
+.curve{margin:4px 0 22px;color:var(--bright)}.curve svg{display:block;width:100%;height:auto;overflow:visible}.curve text{fill:var(--dim);font-family:var(--mono);font-size:11px}.curve .grid{stroke:var(--seam);stroke-width:1}.curve .dot{fill:var(--dim)}.curve .avg{fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round}.curve p{margin:6px 0 0;font-size:12px;color:var(--dim)}
 .legend{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:12px;color:var(--dim)}
 .legend i{display:inline-block;width:9px;height:9px;border:1px solid var(--bright);margin-right:8px} .legend i.f{background:var(--bright)}
 .steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));border-top:1px solid var(--seam)}
@@ -234,6 +237,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
   <p class="label">the chain</p>
   <h2>The chain is the model.</h2>
   <p>Block 0 is a starting model. Every block after it is a change to the weights and the hash of the block before. Replay it from the bottom and you get the same model, bit for bit. The newest 64, as the coordinator has them:</p>
+  <div class="curve" id="curve" hidden></div>
   <div class="shaft" id="shaft"></div>
   <div class="legend"><span><i class="f"></i>a block with a delta merged</span><span><i></i>held: nothing passed, the model unchanged</span></div>
 </div></section>
@@ -404,11 +408,32 @@ function refresh(){
   fetch('tip',{cache:'no-store'}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(t){
     var o={};t.split('\n').forEach(function(l){var p=l.split(' ');if(p[0])o[p[0]]=p[1]});
     tipT={height:+o.height,seal:+o.seal,now:+o.now,phase:o.phase||''};skew=tipT.now-Date.now()/1000;
+    if(o.files&&/^https:\/\//.test(o.files)&&curveAt!==tipT.height){curveAt=tipT.height;curveFrom(o.files.replace(/\/+$/,''))}
   }).catch(function(){tipT=null});
   fetch('status.json',{cache:'no-store'}).then(function(r){return r.ok?r.json():Promise.reject()}).then(chain)
     .catch(function(){$('s-note').textContent='the coordinator is not answering; trying again in 20 s'});
 }
+// the loss block by block, every block since 0: the box writes it to the mirror (progress/progress.csv,
+// after.sh) after each block; until it has, the coordinator's last 64. A dot a block, the line the last 8's mean
+var curveAt=null,curveRows=null;
+function curveFrom(base){
+  fetch(base+'/progress/progress.csv',{cache:'no-store'}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(t){
+    var rows=[];t.trim().split('\n').slice(1).forEach(function(l){var c=l.split(',');if(c.length>2&&isFinite(+c[2]))rows.push({h:+c[0],loss:+c[2]})});
+    if(rows.length>1){curveRows=rows;drawCurve(rows,'every block since the starting model')}}).catch(function(){});
+}
+function drawCurve(rows,what){
+  var W=720,H=200,L=44,R=8,T=10,B=24,lo=1e9,hi=-1e9,n=rows.length,avg=[];
+  rows.forEach(function(r,i){var s=0,k=0;for(var j=Math.max(i?1:0,i-7);j<=i;j++){s+=rows[j].loss;k++}avg.push(s/k);lo=Math.min(lo,r.loss);hi=Math.max(hi,r.loss)});
+  if(hi-lo<0.1){var m=(hi+lo)/2;lo=m-0.05;hi=m+0.05}var pd=(hi-lo)*0.08;lo-=pd;hi+=pd;
+  function x(i){return (L+(W-L-R)*i/Math.max(1,n-1)).toFixed(1)}function y(v){return (T+(H-T-B)*(hi-v)/(hi-lo)).toFixed(1)}
+  var g='';[0,1,2].forEach(function(k){var v=hi-(hi-lo)*k/2;g+='<line class="grid" x1="'+L+'" x2="'+(W-R)+'" y1="'+y(v)+'" y2="'+y(v)+'"/><text x="'+(L-6)+'" y="'+(+y(v)+4)+'" text-anchor="end">'+v.toFixed(2)+'</text>'});
+  rows.forEach(function(r,i){g+='<circle class="dot" cx="'+x(i)+'" cy="'+y(r.loss)+'" r="2"/>'});
+  g+='<polyline class="avg" points="'+avg.map(function(v,i){return x(i)+','+y(v)}).join(' ')+'"/>';
+  g+='<text x="'+L+'" y="'+(H-6)+'">block '+rows[0].h+'</text><text x="'+(W-R)+'" y="'+(H-6)+'" text-anchor="end">'+rows[n-1].h+'</text>';
+  var c=$('curve');c.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" role="img" aria-label="the loss by block">'+g+'</svg><p>The loss, '+what+': a dot a block, each on its own round\'s test text; the line is the last 8 blocks\' mean. Lower is better. Perplexity now '+ppl(avg[n-1])+'.</p>';c.hidden=false;
+}
 function chain(st){
+  if(!curveRows&&st.blocks&&st.blocks.length>1)drawCurve(st.blocks.slice().reverse().map(function(b){return {h:b.height,loss:b.loss}}),'the last '+st.blocks.length+' blocks');
   var bl=st.blocks||[],top=bl[0];
   /* each block measures on its round's own test text, so one block's loss jumps around: the
      strip shows the last 8 blocks' mean, the trend; the rows keep each block's own */
@@ -477,7 +502,7 @@ function onEvent(ev,d){
 }
 function toggle(){
   if(timer){worker.terminate();worker=null;timer=null;bar.classList.remove('on');con.classList.remove('on');btn.textContent=$('c-go').textContent='Start training';
-    upMs+=Date.now()-upFrom;log('stop',nr+' rounds sent, '+nm+' merged · what was sent stays sent');say('stopped · '+nr+' rounds sent, '+nm+' merged');letSleep();return}
+    upMs+=Date.now()-upFrom;run(null);log('stop',nr+' rounds sent, '+nm+' merged · what was sent stays sent');say('stopped · '+nr+' rounds sent, '+nm+' merged');letSleep();return}
   if(!window.Worker||!window.WebAssembly){say('this browser cannot train here: it lacks WebAssembly or workers');return}
   var n=$('name').value.trim();if(!NAME.test(n)){say('a name is 1 to 31 of a-z A-Z 0-9 . _ -');return}
   worker=new Worker('worker.js',{type:'module'});
@@ -485,7 +510,16 @@ function toggle(){
   worker.onerror=function(e){log('error',e.message||'the trainer stopped')};
   worker.postMessage({go:{url:location.origin,name:n,seed:seed(),gpu:$('gpu').checked}});
   timer=1;bar.classList.add('on');con.classList.add('on');btn.textContent=$('c-go').textContent='Stop';upFrom=Date.now();
-  log('start',n);say('starting');if(!$('con').hidden)keepAwake();
+  log('start',n);say('starting');if(!$('con').hidden)keepAwake();run($('con').hidden?'bar':'con');
+  keepStore();
+}
+// ask the browser to keep this device's copy of the text and model (540 MB) instead of clearing it
+// when space runs low; asked on start, the click a browser wants to see first, once a visit
+var storeAsked=false;
+function keepStore(){
+  if(storeAsked||!navigator.storage||!navigator.storage.persist)return;storeAsked=true;
+  navigator.storage.persisted().then(function(p){return p||navigator.storage.persist()}).then(function(p){
+    if(p)log('note','this browser keeps its copy, so a later visit fetches only what is new')}).catch(function(){});
 }
 $('save-key').addEventListener('click',function(){var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['spelaeum key\n'+seed()+'\n'],{type:'text/plain'}));
   a.download='spelaeum.key';document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000)});
@@ -502,8 +536,8 @@ function log(k,text){
 }
 // the console: open, full screen, the screen kept on while it is open and training, dim and drift when left alone
 var con=$('con'),wake=null,restT=null;
-function openCon(){con.hidden=false;keepAwake();poke();$('log').scrollTop=$('log').scrollHeight;$('con-x').focus()}
-function closeCon(){if(document.fullscreenElement)document.exitFullscreen().catch(function(){});con.hidden=true;letSleep();$('open-con').focus()}
+function openCon(){con.hidden=false;if(timer)run('con');keepAwake();poke();$('log').scrollTop=$('log').scrollHeight;$('con-x').focus()}
+function closeCon(){if(timer)run('bar');if(document.fullscreenElement)document.exitFullscreen().catch(function(){});con.hidden=true;letSleep();$('open-con').focus()}
 function keepAwake(){
   if(!timer||wake||!('wakeLock' in navigator)){wakeNote();return}
   navigator.wakeLock.request('screen').then(function(l){wake=l;l.addEventListener('release',function(){wake=null;wakeNote()});wakeNote()}).catch(function(){wakeNote()});
@@ -565,6 +599,16 @@ setInterval(function(){
   try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',paint)}catch(e){}
   try{new MutationObserver(paint).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']})}catch(e){}
 })();
+// a tab that was training when its page went down (a phone reloads one it took memory back
+// from) picks up again on its own, at most 3 times in 10 minutes so a page that keeps going
+// down stops; this tab only (sessionStorage), and stop ends it
+function run(v){try{if(v)sessionStorage.setItem('spel-run',v);else sessionStorage.removeItem('spel-run')}catch(e){}}
+(function(){var was=null,ts=[];try{was=sessionStorage.getItem('spel-run');ts=JSON.parse(sessionStorage.getItem('spel-resumed')||'[]')}catch(e){}
+  if(!was)return;var now=Date.now();ts=ts.filter(function(t){return now-t<600000});
+  if(ts.length>=3){run(null);log('note','the page went down 3 times in 10 minutes while training: press start to try again');return}
+  ts.push(now);try{sessionStorage.setItem('spel-resumed',JSON.stringify(ts))}catch(e){}
+  if(was==='con')openCon();
+  log('note','the page reloaded while it was training: picking up again');toggle()})();
 </script>
 </body>
 </html>

@@ -1723,6 +1723,77 @@ int ch_status_json(const char *dir, FILE *out, int last) {
 	return ferror(out) ? -1 : 0;
 }
 
+/* the chain's progress, block by block from the heads (they stay after a prune): a CSV,
+ * oldest first, or a chart of it (svg 1 paper, 2 night). Row 0 is the starting model, its loss
+ * the one block 1 measured it at. Each block measures on its round's own test text, so the
+ * chart draws each block as a dot and the last 8 blocks' mean as the line, as the page does */
+typedef struct { uint64_t h; double loss, diff; uint32_t all, passed, merged; } prow;
+static int progress_rows(const char *dir, prow **out, size_t *n) {
+	ch_config c; uint64_t height; unsigned char tip[32]; char path[PATHN];
+	*out = NULL; *n = 0;
+	if (ch_load_config(dir, &c) || ch_tip(dir, &height, tip)) return -1;
+	prow *r = calloc((size_t)height + 1, sizeof *r);
+	if (!r) return -1;
+	for (uint64_t b = 1; b <= height; b++) {
+		unsigned char *buf; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
+		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) { free(r); return -1; }
+		if (b == 1) r[0].loss = hd->parent_loss;
+		r[b].h = b; r[b].loss = hd->new_loss; r[b].diff = hd->difficulty; r[b].all = hd->ncontrib;
+		for (uint32_t i = 0; i < hd->ncontrib; i++) { r[b].passed += cs[i].state >= CH_PASSED; r[b].merged += cs[i].state == CH_MERGED; }
+		free(buf);
+	}
+	*out = r; *n = (size_t)height + 1;
+	return 0;
+}
+int ch_progress(const char *dir, FILE *out, int svg) {
+	prow *r; size_t n;
+	if (progress_rows(dir, &r, &n)) return -1;
+	if (!svg) {
+		fprintf(out, "height,loss,perplexity,trainers,passed,merged,difficulty\n");
+		for (size_t i = 0; i < n; i++)
+			fprintf(out, "%llu,%.6f,%.2f,%u,%u,%u,%.9g\n", (unsigned long long)r[i].h, r[i].loss, exp(r[i].loss), r[i].all, r[i].passed, r[i].merged, r[i].diff);
+		free(r);
+		return ferror(out) ? -1 : 0;
+	}
+	const char *bg = svg == 2 ? "#0a0a09" : "#ece7da", *ink = svg == 2 ? "#ece7da" : "#0a0a09", *dim = svg == 2 ? "#6f6a60" : "#8f897c";
+	const double W = 800, H = 280, L = 56, R = 24, T = 52, B = 40;
+	double lo = 1e9, hi = -1e9, *avg = malloc(n * sizeof *avg);
+	if (!avg) { free(r); return -1; }
+	for (size_t i = 0; i < n; i++) {
+		double s = 0; size_t k = 0;
+		for (size_t j = i + 1 > 8 ? i + 1 - 8 : i ? 1 : 0; j <= i; j++) { s += r[j].loss; k++; }   /* the starting model only as itself */
+		avg[i] = s / (double)k;
+		if (r[i].loss < lo) lo = r[i].loss;
+		if (r[i].loss > hi) hi = r[i].loss;
+	}
+	if (hi - lo < 0.1) { double m = (hi + lo) / 2; lo = m - 0.05; hi = m + 0.05; }
+	double pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+	#define PX(i) (L + (n > 1 ? (W - L - R) * (double)(i) / (double)(n - 1) : (W - L - R) / 2))
+	#define PY(v) (T + (H - T - B) * (hi - (v)) / (hi - lo))
+	fprintf(out, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %.0f %.0f\" width=\"%.0f\" height=\"%.0f\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\">\n"
+	             "<rect width=\"100%%\" height=\"100%%\" fill=\"%s\"/>\n", W, H, W, H, bg);
+	fprintf(out, "<text x=\"%.0f\" y=\"26\" font-size=\"15\" fill=\"%s\">Spelaeum · the model's loss, block by block</text>\n", L, ink);
+	fprintf(out, "<text x=\"%.0f\" y=\"26\" font-size=\"12\" fill=\"%s\" text-anchor=\"end\">block %llu · perplexity %.1f (last 8)</text>\n",
+	        W - R, ink, (unsigned long long)r[n - 1].h, exp(avg[n - 1]));
+	for (int g = 0; g <= 2; g++) {   /* three gridlines, their losses */
+		double v = hi - (hi - lo) * g / 2, y = PY(v);
+		fprintf(out, "<line x1=\"%.0f\" x2=\"%.0f\" y1=\"%.1f\" y2=\"%.1f\" stroke=\"%s\" stroke-width=\"0.6\"/>"
+		             "<text x=\"%.0f\" y=\"%.1f\" font-size=\"11\" fill=\"%s\" text-anchor=\"end\">%.2f</text>\n", L, W - R, y, y, dim, L - 8, y + 4, dim, v);
+	}
+	fprintf(out, "<text x=\"%.0f\" y=\"%.0f\" font-size=\"11\" fill=\"%s\">block 0</text>"
+	             "<text x=\"%.0f\" y=\"%.0f\" font-size=\"11\" fill=\"%s\" text-anchor=\"end\">%llu</text>"
+	             "<text x=\"%.0f\" y=\"%.0f\" font-size=\"11\" fill=\"%s\" text-anchor=\"middle\">loss on each round's test text · lower is better</text>\n",
+	        L, H - 14, dim, W - R, H - 14, dim, (unsigned long long)r[n - 1].h, (L + W - R) / 2, H - 14, dim);
+	for (size_t i = 0; i < n; i++) fprintf(out, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"2\" fill=\"%s\"/>", PX(i), PY(r[i].loss), dim);
+	fprintf(out, "\n<polyline fill=\"none\" stroke=\"%s\" stroke-width=\"2\" stroke-linejoin=\"round\" points=\"", ink);
+	for (size_t i = 0; i < n; i++) fprintf(out, "%s%.1f,%.1f", i ? " " : "", PX(i), PY(avg[i]));
+	fprintf(out, "\"/>\n</svg>\n");
+	#undef PX
+	#undef PY
+	free(avg); free(r);
+	return ferror(out) ? -1 : 0;
+}
+
 /* ── credit ─────────────────────────────────────────────────────────────── */
 
 /* one job's operations: 6 x the weights each token passes through x its tokens.

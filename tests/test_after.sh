@@ -34,7 +34,9 @@ cat > "$B/hf" <<EOF
 echo "\$4" >> "$B/sent"
 EOF
 chmod +x "$B/hf"
-run() { SPEL_MIRROR_OUT="$B/mirror" SPEL_HF="$B/hf" SPEL_BIN=./spel sh deploy/after.sh "$B/cave" 1 >/dev/null 2>&1; }
+# hakm: says which model it ran
+printf '#!/bin/sh\necho "<from> $(basename "$1")"\n' > "$B/hakm"; chmod +x "$B/hakm"
+run() { SPEL_MIRROR_OUT="$B/mirror" SPEL_HF="$B/hf" SPEL_BIN=./spel SPEL_PROGRESS_OUT="$B/prog" SPEL_HAKM="$B/hakm" sh deploy/after.sh "$B/cave" "${1:-1}" >/dev/null 2>&1; }
 blk=blocks/000/000001.blk
 
 : > "$B/down"
@@ -54,5 +56,19 @@ ck "  the mirror's height is 1" '[ "$(cat "$B/cave/mirrored" 2>/dev/null)" = 1 ]
 : > "$B/sent"
 run && r=0 || r=$?
 ck "a run with nothing new sends no block again" '[ "$r" = 0 ] && ! grep -qx "$blk" "$B/sent"'
+
+# the progress page: rows from block 0 with this block's date, the charts, a sample after each block
+P="$B/prog/out"
+ck "the progress page goes up as one commit" 'grep -qx progress "$B/sent"'
+ck "  a row a block from 0, the new block dated" 'sed -n 1p "$P/progress.csv" | grep -qx "height,date,loss,perplexity,trainers,passed,merged,difficulty" && grep -q "^0,," "$P/progress.csv" && grep -Eq "^1,20[0-9-]+T[0-9:]+Z,[0-9.]+," "$P/progress.csv"'
+ck "  the chart, paper and night" 'grep -q "<svg" "$P/chart.svg" && grep -q "#0a0a09" "$P/chart-night.svg"'
+ck "  what the model writes: the tip, then the starting model, markup escaped" 'grep -q "^## block 1 · " "$P/samples.md" && grep -q "^## block 0 · the starting model" "$P/samples.md" && grep -q "^> &lt;from&gt; tip.mlf2" "$P/samples.md" && [ "$(grep -n "^## block 1 " "$P/samples.md" | cut -d: -f1)" -lt "$(grep -n "^## block 0 " "$P/samples.md" | cut -d: -f1)" ]'
+d1=$(grep "^1," "$P/progress.csv" | cut -d, -f2)
+./spel train "$B/cave" --name t --key "$B/t.key" >/dev/null 2>&1; ./spel seal "$B/cave" >/dev/null 2>&1
+sleep 1; run 2
+ck "the next block: its row added, the first block's date kept, one sample each" '[ "$(grep "^1," "$P/progress.csv" | cut -d, -f2)" = "$d1" ] && grep -q "^2,20" "$P/progress.csv" && [ "$(grep -c "^## block 1 " "$P/samples.md")" = 1 ] && grep -q "^## block 2 · " "$P/samples.md"'
+printf '#!/bin/sh\n[ "$4" != progress ] || exit 1\n' > "$B/hf2"; chmod +x "$B/hf2"
+SPEL_MIRROR_OUT="$B/mirror" SPEL_HF="$B/hf2" SPEL_BIN=./spel SPEL_PROGRESS_OUT="$B/prog" SPEL_HAKM="$B/hakm" sh deploy/after.sh "$B/cave" 2 >/dev/null 2>"$B/err" && r=0 || r=$?
+ck "the progress page failing to go up leaves the hook passing, and says so" '[ "$r" = 0 ] && grep -q "progress page did not update" "$B/err"'
 
 [ $fails = 0 ] && echo "test_after: all ok" || { echo "test_after: $fails FAILED"; exit 1; }
