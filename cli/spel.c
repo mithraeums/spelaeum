@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 
 static void usage(void) {
 	fprintf(stderr,
@@ -45,6 +46,9 @@ static void usage(void) {
 		"                                            its chain (made and brought up to date here), the\n"
 		"                                            delta is sent there\n"
 		"                         [--loop]           with --url: round after round until stopped\n"
+		"                         [--jobs N (4)]     with --url: jobs a round, each on its own shard, as many\n"
+		"                                            as fit before the round closes (at most 4)\n"
+		"                         [--job N (0)]      without --url: which of this key's jobs to train (0 to 3)\n"
 		"                         [--files URL]      with --url: the mirror to take big files from, in place\n"
 		"                                            of the one the coordinator names (file:// too; \"\" for none)\n"
 		"                         [--cpu]            train on the CPU though spel was built for the GPU (make GPU=1)\n"
@@ -162,7 +166,7 @@ int main(int argc, char **argv) {
 	int first = 3;
 	if (!strcmp(cmd, "mirror")) { if (argc < 4) { usage(); return 2; } out = argv[3]; first = 4; }
 	ch_params p = { 64, 200, 8, 3e-4f, 32, 0.002, 4096, 0, 0 };
-	int full = 0, niceness = 19, loop = 0, port = NET_PORT, round_s = 600, progress_svg = 0;
+	int full = 0, niceness = 19, loop = 0, job = 0, jobs = CH_JOBS, port = NET_PORT, round_s = 600, progress_svg = 0;
 	long keep = 64;
 	for (int i = first; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -184,6 +188,8 @@ int main(int argc, char **argv) {
 		else if (OPT("--port")) port = atoi(v);
 		else if (OPT("--round")) round_s = atoi(v);
 		else if (!strcmp(a, "--loop")) loop = 1;
+		else if (OPT("--job")) job = atoi(v);
+		else if (OPT("--jobs")) jobs = atoi(v);
 		else if (OPT("--shards")) p.shards = atoi(v);
 		else if (OPT("--stripe")) p.stripe = atoi(v);
 		else if (OPT("--steps")) p.steps = atoi(v);
@@ -210,13 +216,14 @@ int main(int argc, char **argv) {
 		return ch_init(dir, model, opt, data, &p) ? 1 : 0;
 	}
 	if (!strcmp(cmd, "train")) {
-		if (!trainer) { usage(); return 2; }
+		if (!trainer || job < 0 || job >= CH_JOBS || jobs < 1 || jobs > CH_JOBS) { usage(); return 2; }
 		char hex[65];
 		ch_key key;
 		if (load_key(keyf, &key)) return 1;
 		if (!url) {
-			if (ch_train(dir, trainer, &key, hex)) return 1;
-			printf("%s\n", hex);
+			int r = ch_train_job(dir, trainer, &key, job, hex);
+			if (r < 0) return 1;
+			if (r == 0) printf("%s\n", hex);
 			return 0;
 		}
 		for (;;) {
@@ -227,11 +234,29 @@ int main(int argc, char **argv) {
 				sleep(30);
 				continue;
 			}
+			time_t t0 = time(NULL);
 			if (ch_train(dir, trainer, &key, hex)) return 1;
-			if (net_submit(url, dir, hex)) {   /* too late for the round, or refused: the next one may take it */
+			long long took = (long long)(time(NULL) - t0);
+			int sent = !net_submit(url, dir, hex);
+			if (!sent) {   /* too late for the round, or refused: the next one may take it */
 				fprintf(stderr, "train: the coordinator did not take %.16s\n", hex);
 				if (!loop) return 1;
 			} else printf("%s\n", hex);
+			/* more jobs on the same block, each on its own shard, while one more fits before the round
+			 * closes (the last one's time and a quarter, and half a minute to send it) */
+			for (int j = 1; sent && j < jobs; j++) {
+				net_tip n2;
+				if (net_tip_get(url, dir, &n2) || n2.height != t.height || n2.seal - n2.now < took + took / 4 + 30) break;
+				t.seal = n2.seal; t.now = n2.now;
+				t0 = time(NULL);
+				int r = ch_train_job(dir, trainer, &key, j, hex);
+				if (r < 0) return 1;
+				if (r == 1) continue;
+				took = (long long)(time(NULL) - t0);
+				if (net_submit(url, dir, hex)) { fprintf(stderr, "train: the coordinator did not take %.16s\n", hex); break; }
+				printf("%s\n", hex);
+				fflush(stdout);
+			}
 			if (!loop) return 0;
 			fflush(stdout);
 			int checked = 0;

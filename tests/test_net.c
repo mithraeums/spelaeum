@@ -2,7 +2,7 @@
 /* test_net.c — a chain over HTTP, for real on localhost: a coordinator in a child
    process, a trainer that fetches the chain, replays it, trains and submits, a round
    sealed on the clock, the trainer's copy brought up to the new block and verified
-   with every loss re-run. And what the coordinator must refuse: a second delta
+   with every loss re-run. And what the coordinator must refuse: a second delta on one shard
    from one key (under any name), a signature that is not the key's, junk, an
    oversized body, a stale delta, and any file that is not on its list (pending
    deltas above all). Then a mirror: a coordinator whose mirror is down, its
@@ -201,8 +201,14 @@ int main(void) {
 	snprintf(a, sizeof a, "%s/trainers/anna.opt", M); remove(a);
 	fprintf(stderr, "(the refusal below is expected)\n");
 	ck(ch_train(M, "anna", KEY("ann"), again) == 0 && strcmp(again, ann) && net_submit(url, M, again) != 0 && count_dlt(S) == 1,
-	   "nor under another name: one key, one delta a round");
+	   "nor under another name: one key, one delta a shard a round");
 	snprintf(a, sizeof a, "%s/pending/%s.dlt", M, again); remove(a);
+	{	/* her next job on the same block lands on a shard of its own, and is taken */
+		int r = 1;
+		for (int j = 1; r == 1 && j < CH_JOBS; j++) r = ch_train_job(M, "ann", KEY("ann"), j, again);
+		ck(r == 0 && net_submit(url, M, again) == 0 && count_dlt(S) == 2, "a second job from the same key, on another shard, is taken");
+		snprintf(a, sizeof a, "%s/pending/%s.dlt", S, again); remove(a);
+	}
 	{	/* bob's delta with one bit of its signature flipped: same commit, not his signature */
 		char cmd[1500];
 		snprintf(a, sizeof a, "%s/pending/%s.dlt", M, bob);

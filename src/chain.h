@@ -142,6 +142,12 @@ int ch_tip(const char *dir, uint64_t *height, unsigned char hash[32]);
 
 /* The shard a trainer (its public key) works on above a parent. */
 uint32_t ch_shard(const unsigned char parent[32], const unsigned char key[32], int shards);
+/* A key may send up to CH_JOBS jobs a block, job j on ch_shard_job (job 0's is ch_shard, so
+ * blocks from before hold); a job whose shard is an earlier job's is not trained. ch_job_of:
+ * the first job of this key above this parent on that shard, -1 when it is none of them. */
+#define CH_JOBS 4
+uint32_t ch_shard_job(const unsigned char parent[32], const unsigned char key[32], int shards, int job);
+int ch_job_of(const unsigned char parent[32], const unsigned char key[32], int shards, uint32_t shard);
 /* The experts a trainer trains above a parent on an expert chain: per of each of the
  * layers' experts, as units 1 + l x experts + e, sorted. Writes layers x per units
  * and returns that count; -1 unless 1 <= per <= experts. */
@@ -168,6 +174,9 @@ float ch_lr(const ch_config *c, uint64_t height);
 /* Train one job on the tip as key, labelled trainer; writes pending/<commit>.dlt, signed,
  * and its hex to commit_hex. */
 int ch_train(const char *dir, const char *trainer, const ch_key *key, char commit_hex[65]);
+/* The same for job `job` (0 to CH_JOBS - 1) of this key on this block: 0 when it wrote one,
+ * 1 when that job's shard is an earlier job's (nothing to train), -1 on an error. */
+int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int job, char commit_hex[65]);
 /* Close the round: check every pending delta, write the block, move the tip.
  * Prints what happened. 0 on success, 1 when nothing was pending. */
 int ch_seal(const char *dir);

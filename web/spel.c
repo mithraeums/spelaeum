@@ -9,7 +9,8 @@
  *   heads   DIR FROM FILE [UPTO]  head parts from a /heads answer into DIR/blocks, none past UPTO
  *   join    DIR MODEL             take DIR/MODEL as tip.mlf2 when its hash is the last head's
  *   prune   DIR KEEP              cut the floats off all but the last KEEP blocks
- *   train   DIR NAME SEEDHEX      one job; prints the delta's hex
+ *   train   DIR NAME SEEDHEX [JOB]  one job (job JOB of the key's on this block, 0 to 3); prints the
+ *                                 delta's hex, or - when that job's shard is an earlier job's
  *   check   DIR ROUND DELTA SEEDHEX  a closed round's delta checked on DIR's tip; prints the
  *                                 signed verdict (136 bytes) in hex, to POST to /verdict
  *   credit  DIR KEYHEX            a public key's credit as one JSON line: passed,
@@ -139,9 +140,10 @@ int main(int argc, char **argv) {
 		printf(fails ? "gpucheck: %d FAILED\n" : "gpucheck: all agree\n", fails);
 		return fails ? 1 : 0;
 	}
-	if (!strcmp(cmd, "train") && argc == 5) {
-		if (seed_of(argv[4], &k) || ch_train(argv[2], argv[3], &k, hx)) return 1;
-		printf("%s\n", hx);
+	if (!strcmp(cmd, "train") && (argc == 5 || argc == 6)) {   /* JOB: which of the key's jobs on this block (0) */
+		int r = seed_of(argv[4], &k) ? -1 : ch_train_job(argv[2], argv[3], &k, argc == 6 ? atoi(argv[5]) : 0, hx);
+		if (r < 0) return 1;
+		printf("%s\n", r ? "-" : hx);   /* -: that job's shard was an earlier job's, nothing trained */
 		return 0;
 	}
 	if (!strcmp(cmd, "check") && argc == 6) {
@@ -175,6 +177,6 @@ int main(int argc, char **argv) {
 		free(cr);
 		return 0;
 	}
-	fprintf(stderr, "usage: key SEEDHEX | start DIR | advance DIR | heads DIR FROM FILE [UPTO] | join DIR MODEL | prune DIR KEEP | train DIR NAME SEEDHEX | check DIR ROUND DELTA SEEDHEX | credit DIR KEYHEX\n");
+	fprintf(stderr, "usage: key SEEDHEX | start DIR | advance DIR | heads DIR FROM FILE [UPTO] | join DIR MODEL | prune DIR KEEP | train DIR NAME SEEDHEX [JOB] | check DIR ROUND DELTA SEEDHEX | credit DIR KEYHEX\n");
 	return 2;
 }

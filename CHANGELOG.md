@@ -11,6 +11,8 @@ All notable changes to Spelaeum (`spel`).
 - the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
 
 ### added
+- several jobs a round: a key may send up to four jobs on one block, job j on a shard from the parent, its key and j (job 0's is the shard a key always had, so every block before holds); a job whose shard repeats an earlier job's is skipped, a second delta on one shard is set aside, and each passed job counts toward its key's credit. The page and `spel train --url` train job after job while one more fits before the round closes (the last one's time and a quarter, and half a minute to send); `--jobs N` caps it, `--job N` trains one by hand. The iPad that trained 13 hours overnight trained about 2.5 minutes of every 18
+- the grade shows from the moment the page opens: the tab keeps its key's last credit and the worker counts it again after each round (it read none yet until the first round after a reload)
 - the chain panel shows what the model writes: the newest block's text beside the starting model's, from the progress page's samples.md
 - a page that went down while training says where it was when it picks up again
 - a progress page on Hugging Face, redrawn by the coordinator after every block (deploy/after.sh, in the dataset's progress/): progress.csv (every block's loss, perplexity, trainers, passed, merged, difficulty and the date it went up), chart.svg and chart-night.svg, and samples.md (the hako engine continues the same words the same way after each block, the starting model last); one commit a block, and a failed one leaves the mirror alone. The README and mithraeum.studio show the chart
@@ -25,6 +27,7 @@ All notable changes to Spelaeum (`spel`).
 - a job the GPU fails trains on the CPU in the same round, and the console shows the GPU's whole error
 
 ### fixed
+- the grades table's right-aligned columns ran into each other ("a phone, in a tabone RTX 3060", "10¹⁷a year and a half"): each keeps a gap on its left, shorter headers, and a tighter table on a phone
 - an iPhone tab was still reloaded at the end of every GPU job: the weights and optimizer went up to the GPU and came back whole, each of the four (59 MB on the first chain) taking a copy of its own on the way. They move 4 MB at a time through one staging buffer now, and writes to the browser's disk go 4 MB at a time too; in Chrome on the first chain the tab sits at about 640 MB while training (was 1080) and peaks at 833 MB at the end of a job (was 1367)
 - an iPhone tab was reloaded at the end of every job ("a problem occurred"), so it never sent one: the optimizer (118 MB on the first chain) was written into the page's memory with copies on the way. It goes straight to the browser's disk now, two files taking turns, the newer read in place and the one written marked whole last; at the end of a job Chrome's tab peaked 334 MB lower (1346 to 1012 MB) and sits 73 MB lower while training
 - a tab left every block it fetched in the browser's storage, up to 8 whole ones a visit, and a later visit never read them again: a visit now clears what earlier ones left (blocks, another name's optimizer, other chains' folders), keeping the data, genesis and its own optimizer

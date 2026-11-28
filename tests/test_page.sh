@@ -57,6 +57,9 @@ if man:
 			b = open(f'{web}/{f}', 'rb').read(24)
 			if b[:8] == b'\x89PNG\r\n\x1a\n': dims = struct.unpack('>II', b[16:24])
 		ck(f'a {n} icon whose file is {n}x{n}', dims == (n, n))
+# the grade from the start, not only after the tab's next round: the credit is kept with its key and read on load
+ck('the page keeps its last credit and reads it back on load',
+   re.search(r"store\('spel-credit',\[seed\(\)", page) is not None and re.search(r"store\('spel-credit'\)\|\|''\)\.split", page) is not None)
 print(f'test_page: {"all ok" if not fails else f"{fails} failed"}')
 sys.exit(1 if fails else 0)
 EOF

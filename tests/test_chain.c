@@ -391,7 +391,8 @@ int main(void) {
 	ck(ch_train(DIRP, "carol", KEY("carol"), ca) == 0, "carol trains block 2");
 	forge(tip, "mallory", ch_shard(tip, PK("mallory"), p.shards), np, 0.05f, 0);       /* noise: lands, fails */
 	forge(g, "stale", ch_shard(g, PK("stale"), p.shards), np, 0.0f, 0);                /* trained on genesis */
-	forge(tip, "liar", (ch_shard(tip, PK("liar"), p.shards) + 1) % p.shards, np, 0.0f, 0);   /* claims another shard */
+	{ uint32_t ls = 0; while (ch_job_of(tip, PK("liar"), p.shards, ls) >= 0) ls++;
+	  forge(tip, "liar", ls, np, 0.0f, 0); }   /* claims a shard none of its jobs has */
 	forge(tip, "misnamed", ch_shard(tip, PK("misnamed"), p.shards), np, 0.0f, 1);      /* name is not its hash */
 	SIGNER = "mallory";   /* alice's key and name, mallory's signature */
 	forge(tip, "alice", ch_shard(tip, PK("alice"), p.shards), np, 0.0f, 0);
@@ -506,6 +507,50 @@ int main(void) {
 		at(op, "trainers/dave.opt");
 		ck(remove(f1) == 0 && remove(op) == 0, "micro: dave's delta and optimizer cleared away");
 		snprintf(cmd, sizeof cmd, "rm -rf '%s'", cp);
+		if (system(cmd) != 0) fails++;
+	}
+
+	/* several jobs a key a block (CH_JOBS), each on its own shard; on a copy, so the heights below stay */
+	{
+		char keep[256], cmd[700], j0[65], j1[65], jx[65], nm[16] = "", nc[16] = "";
+		snprintf(keep, sizeof keep, "%s", DIRP);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-jobs' && cp -R '%s' '%s-jobs'", keep, keep, keep);
+		ck(system(cmd) == 0, "jobs: a copy of the chain");
+		snprintf(DIRP, sizeof DIRP, "%s-jobs", keep);
+		uint64_t jh; unsigned char jt[32];
+		ck(ch_tip(DIRP, &jh, jt) == 0, "jobs: the copy's tip");
+		for (int i = 0; i < 4000 && (!nm[0] || !nc[0]); i++) {   /* a key whose four jobs land on four shards, and one whose job 2 lands on job 1's */
+			char t[16]; snprintf(t, sizeof t, "j%d", i);
+			uint32_t s0 = ch_shard_job(jt, PK(t), p.shards, 0), s1 = ch_shard_job(jt, PK(t), p.shards, 1);
+			uint32_t s2 = ch_shard_job(jt, PK(t), p.shards, 2), s3 = ch_shard_job(jt, PK(t), p.shards, 3);
+			if (!nm[0] && s0 != s1 && s0 != s2 && s0 != s3 && s1 != s2 && s1 != s3 && s2 != s3) snprintf(nm, sizeof nm, "%s", t);
+			if (!nc[0] && s0 != s1 && s1 == s2) snprintf(nc, sizeof nc, "%s", t);
+		}
+		ck(nm[0] && nc[0], "jobs: keys for the cases below");
+		uint32_t s0 = ch_shard(jt, PK(nm), p.shards);
+		ck(ch_shard_job(jt, PK(nm), p.shards, 0) == s0 && ch_job_of(jt, PK(nm), p.shards, s0) == 0, "jobs: job 0's shard is the one a key always had, so blocks from before hold");
+		int r0 = ch_train_job(DIRP, nm, KEY(nm), 0, j0), r1 = ch_train_job(DIRP, nm, KEY(nm), 1, j1);
+		ck(r0 == 0 && r1 == 0 && strcmp(j0, j1) && count_suffix("pending", ".dlt") == 2, "jobs: one key trains two jobs on one block, two deltas on two shards");
+		ck(ch_train_job(DIRP, nm, KEY(nm), CH_JOBS, jx) < 0 && ch_train_job(DIRP, nm, KEY(nm), -1, jx) < 0, "jobs: none past the last, none before the first");
+		ck(ch_train_job(DIRP, nc, KEY(nc), 2, jx) == 1 && count_suffix("pending", ".dlt") == 2, "jobs: a job on an earlier job's shard is not trained");
+		forge(jt, nm, s0, np, 0.0f, 0);   /* a second delta on job 0's shard */
+		{ uint32_t out = 0; while (ch_job_of(jt, PK(nm), p.shards, out) >= 0) out++;
+		  forge(jt, nm, out, np, 0.0f, 0); }   /* and one on a shard none of its jobs has */
+		ch_bhead jb; ch_contrib jc[8];
+		int dups = count_suffix("pending", ".dup"), bads = count_suffix("pending", ".bad");   /* the copy carries round 2's */
+		int sealed = ch_seal(DIRP) == 0 && read_head(jh + 1, &jb, jc, 8) == 0;
+		int mine = 0;
+		for (uint32_t i = 0; sealed && i < jb.ncontrib; i++) mine += !memcmp(jc[i].key, PK(nm), 32);
+		ck(sealed && jb.ncontrib == 2 && mine == 2 && jc[0].shard != jc[1].shard, "jobs: the block takes both of the key's jobs");
+		ck(count_suffix("pending", ".dup") == dups + 1 && count_suffix("pending", ".bad") == bads + 1, "jobs: a second on the same shard is set aside, and one on a shard it was not given");
+		ch_credit *cr = NULL;
+		long ncr = ch_credits(DIRP, &cr, NULL); int found = 0;
+		for (long i = 0; i < ncr; i++) if (!memcmp(cr[i].key, PK(nm), 32)) found = (int)(cr[i].passed + cr[i].refused);
+		free(cr);
+		ck(found == 2, "jobs: and its credit counts both");
+		ck(ch_verify(DIRP, 1) == 0, "jobs: a block with two of one key's jobs replays");
+		snprintf(DIRP, sizeof DIRP, "%s", keep);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-jobs'", keep);
 		if (system(cmd) != 0) fails++;
 	}
 

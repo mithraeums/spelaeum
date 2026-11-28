@@ -20,13 +20,15 @@ import { openGpu } from './gpu.js';
 
 const WHOLE = 8;   // NET_WHOLE: this many blocks behind or less, fetch them whole
 const MIRROR_WAIT = 90;   // NET_MIRROR_WAIT: seconds to wait for the mirror to reach the tip
+export const JOBS = 4;   // CH_JOBS (src/chain.h): jobs one key may send a block, each on its own shard
 
 export class Trainer {
 	// gpu: train on the GPU when the browser has one (WebGPU and JSPI); false keeps to the CPU
-	constructor({ url, files, module, name, seed, on = () => {}, mirrorWait = MIRROR_WAIT, gpu = true }) {
+	constructor({ url, files, module, name, seed, on = () => {}, mirrorWait = MIRROR_WAIT, gpu = true, jobs = JOBS }) {
 		this.url = url.replace(/\/+$/, '');
 		this.files = files;   // undefined: the coordinator's mirror
 		this.mirrorWait = mirrorWait;
+		this.jobs = Math.max(1, Math.min(JOBS, jobs));   // jobs a round at most (spel train --jobs)
 		this.fromFiles = 0; this.fromUrl = 0;
 		this.module = module; this.name = name; this.seed = seed; this.on = on;
 		this.fs = new Fs();
@@ -261,12 +263,32 @@ export class Trainer {
 		return t;
 	}
 
+	// a round: job 0 on the new block, then more on the same block, each on a shard of its own
+	// (CH_JOBS, src/chain.h), while one more fits before the round closes: the last one's time and
+	// a quarter, and half a minute to send it. A device that trains fast trains more of each round
 	async trainOnce() {
 		const t = await this.sync();
-		this.on('job', { height: t.height });
+		let took = 0, sent = false;
+		for (let job = 0; job < this.jobs && !this.stopped; job++) {
+			if (job) {
+				let now;
+				try { now = await this.tip(); } catch { break; }
+				if (now.height !== t.height || (now.seal || 0) - (now.now || 0) < took * 1.25 + 30) break;
+			}
+			const t0 = Date.now(), r = await this.trainJob(t, job);
+			if (r === 'skip') continue;
+			took = (Date.now() - t0) / 1000;
+			sent = r === 'sent';
+			if (!sent) break;
+		}
+		return t;
+	}
+
+	async trainJob(t, job) {
+		this.on('job', { height: t.height, job, jobs: JOBS });
 		let hex;
 		await this.readyOpt();
-		try { hex = await this.spel('train', '/c', this.name, this.seed); } catch (e) {
+		try { hex = await this.spel('train', '/c', this.name, this.seed, String(job)); } catch (e) {
 			if (!this.onGpu) throw e;
 			/* a GPU that fails a job (a driver, a limit this one has) is left off for the session, and the
 			   same job trains on the CPU at once rather than the round being lost */
@@ -274,15 +296,16 @@ export class Trainer {
 			this.on('log', `the GPU failed this job (${this.gpu.failed}); it trains on the CPU from here on\n`);
 			this.on('device', { name: null });
 			await this.readyOpt();
-			hex = await this.spel('train', '/c', this.name, this.seed);
+			hex = await this.spel('train', '/c', this.name, this.seed, String(job));
 		}
 		await this.keepOpt();
+		if (hex === '-') return 'skip';
 		const path = `pending/${hex}.dlt`, body = this.fs.read(path);
 		const r = await fetch(`${this.url}/submit`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
 		const said = (await r.text()).trim();
 		this.fs.remove(path);
-		this.on(r.ok ? 'sent' : 'refused', { height: t.height, hex, said });
-		return t;
+		this.on(r.ok ? 'sent' : 'refused', { height: t.height, job, hex, said });
+		return r.ok ? 'sent' : 'refused';
 	}
 
 	// what earlier visits left: their blocks (a visit starts again from the mirror's snapshot, so

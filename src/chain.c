@@ -240,6 +240,20 @@ uint32_t ch_shard(const unsigned char parent[32], const unsigned char key[32], i
 	return (uint32_t)(h64(h) % (uint64_t)shards);
 }
 
+/* job 0 is ch_shard, so every block before several jobs a key still checks out */
+uint32_t ch_shard_job(const unsigned char parent[32], const unsigned char key[32], int shards, int job) {
+	if (job <= 0) return ch_shard(parent, key, shards);
+	unsigned char h[32], jb[4] = { (unsigned char)job, (unsigned char)(job >> 8), (unsigned char)(job >> 16), (unsigned char)(job >> 24) };
+	sha256_ctx c; sha256_init(&c);
+	sha256_add(&c, "spelaeum shard\n", 15); sha256_add(&c, parent, 32); sha256_add(&c, key, 32); sha256_add(&c, jb, 4);
+	sha256_done(&c, h);
+	return (uint32_t)(h64(h) % (uint64_t)shards);
+}
+int ch_job_of(const unsigned char parent[32], const unsigned char key[32], int shards, uint32_t shard) {
+	for (int j = 0; j < CH_JOBS; j++) if (ch_shard_job(parent, key, shards, j) == shard) return j;
+	return -1;
+}
+
 /* Floyd's sampling per layer: per draws from the layer's own hash, each a new
  * expert, kept sorted as they land */
 int ch_units(const unsigned char parent[32], const unsigned char key[32], int layers, int experts, int per, uint32_t *out) {
@@ -731,6 +745,11 @@ int ch_key_load(const char *path, ch_key *k, int make) {
 /* ── train ───────────────────────────────────────────────────────────────── */
 
 int ch_train(const char *dir, const char *trainer, const ch_key *key, char commit_hex[65]) {
+	return ch_train_job(dir, trainer, key, 0, commit_hex) == 0 ? 0 : -1;
+}
+
+int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int job, char commit_hex[65]) {
+	if (job < 0 || job >= CH_JOBS) { fprintf(stderr, "chain: a key trains jobs 0 to %d a block\n", CH_JOBS - 1); return -1; }
 	if (!name_ok(trainer)) { fprintf(stderr, "chain: a trainer name is 1-31 of a-z A-Z 0-9 - _ .\n"); return -1; }
 	ch_config c; ch_ids d = {0};
 	uint64_t height; unsigned char parent[32];
@@ -745,6 +764,11 @@ int ch_train(const char *dir, const char *trainer, const ch_key *key, char commi
 	uint32_t *un = nu > 0 ? malloc((size_t)nu * sizeof *un) : NULL;
 	if (!m || !base || !in || !tg || !win || !un || (nu = job_units(m, &c.p, height + 1, parent, key->pk, un)) < 1) goto out;
 	if (too_short(d.n, c.p.shards, c.p.stripe, T)) { fprintf(stderr, "chain: the data is too short for this model\n"); goto out; }
+	uint32_t shard = ch_shard_job(parent, key->pk, c.p.shards, job);
+	if (ch_job_of(parent, key->pk, c.p.shards, shard) != job) {   /* its shard is an earlier job's: nothing new to train */
+		fprintf(stderr, "train: job %d of %d lands on job %d's shard, skipped\n", job + 1, CH_JOBS, ch_job_of(parent, key->pk, c.p.shards, shard) + 1);
+		rc = 1; goto out;
+	}
 
 	/* warm: the trainer's own optimizer, else the genesis one, else cold */
 	char optp[PATHN], name[96];
@@ -759,19 +783,19 @@ int ch_train(const char *dir, const char *trainer, const ch_key *key, char commi
 		if (access(gp, F_OK) == 0) { if (tr_load_opt(m, gp, &orng)) goto out; from = "the genesis optimizer"; }
 	}
 
-	uint32_t shard = ch_shard(parent, key->pk, c.p.shards);
 	unsigned char jh[32];   /* the job's own randomness, as fixed as its shard */
 	sha256_ctx sc; sha256_init(&sc);
 	sha256_add(&sc, "spelaeum job\n", 13); sha256_add(&sc, parent, 32); sha256_add(&sc, key->pk, 32);
+	if (job) { unsigned char jb[4] = { (unsigned char)job, (unsigned char)(job >> 8), (unsigned char)(job >> 16), (unsigned char)(job >> 24) }; sha256_add(&sc, jb, 4); }
 	sha256_done(&sc, jh);
 	uint64_t rng = h64(jh);
 	float *p = tr_params(m);
 	memcpy(base, p, np * sizeof(float));
 	int warm = c.p.steps / 10 > 0 ? c.p.steps / 10 : 1;
 	double loss = 0;
-	fprintf(stderr, "train: height %llu, shard %u of %d, %d steps of %d x %d, %s, on %s\n",
+	fprintf(stderr, "train: height %llu, shard %u of %d, %d steps of %d x %d, %s, on %s, job %d of %d\n",
 	        (unsigned long long)height, shard, c.p.shards, c.p.steps, B, T, from,
-	        !tr_cfg(m)->experts && tr_gpu_name() ? tr_gpu_name() : "the CPU");
+	        !tr_cfg(m)->experts && tr_gpu_name() ? tr_gpu_name() : "the CPU", job + 1, CH_JOBS);
 	if (trunk) fprintf(stderr, "  a trunk round: the trunk and its routers, every expert frozen\n");
 	else if (moe) {   /* its experts and nothing else, on the loss the seal checks: with the routers frozen, aux
 	                losses could only bend earlier experts to steer later routers */
@@ -931,7 +955,7 @@ static float *read_delta(const char *path, const unsigned char want[32], const u
 	at = sizeof *h + (moe ? 4 + 4 * (size_t)nu : 0); n = units_len(m, moe, un, nu);
 	if ((h->version & ~(uint32_t)CH_Q8) != (moe ? CH_UNITS : CH_VERSION)) { *why = moe ? "a dense delta on an expert chain" : "an expert delta on a dense chain"; goto bad; }
 	if (h->n != n || len != at + (h->version & CH_Q8 ? q8_units_len(m, moe, un, nu) : n * 4) + CH_SIG) { *why = "wrong size for this model"; goto bad; }
-	if (h->shard != ch_shard(parent, h->key, cp->shards)) { *why = "trained on a shard it was not given"; goto bad; }
+	if (ch_job_of(parent, h->key, cp->shards, h->shard) < 0) { *why = "trained on a shard it was not given"; goto bad; }
 	if (moe && (len < at || memcmp(b + sizeof *h, &(uint32_t){ (uint32_t)nu }, 4) || memcmp(b + sizeof *h + 4, un, 4 * (size_t)nu))) {
 		*why = "it names units it was not given"; goto bad;
 	}
@@ -992,8 +1016,8 @@ static int gather(const char *dir, const ch_params *cp, const tr_model *m, uint6
 	int k = 0;
 	for (int i = 0; i < np_; i++) {
 		int dup = 0;
-		for (int j = 0; j < k; j++) dup |= !memcmp(ps[j].c.key, ps[i].c.key, 32);
-		if (dup) set_aside(ps[i].path, "a second delta from the same key this round", "dup");
+		for (int j = 0; j < k; j++) dup |= !memcmp(ps[j].c.key, ps[i].c.key, 32) && ps[j].c.shard == ps[i].c.shard;
+		if (dup) set_aside(ps[i].path, "a second delta from the same key on the same shard this round", "dup");
 		else ps[k++] = ps[i];
 	}
 	*out = ps;
@@ -1359,7 +1383,7 @@ int ch_check(const char *dir, const char *round, const char *delta, unsigned cha
 	/* the seed and the shards are worked out here, not taken on trust */
 	ch_seed(parent, (const unsigned char (*)[32])cm, n, want);
 	int good = !memcmp(want, seed, 32);
-	for (int i = 0; good && i < n; i++) good = sh[i] == ch_shard(parent, ks[i], c.p.shards) && (i == 0 || memcmp(cm[i - 1], cm[i], 32) < 0);
+	for (int i = 0; good && i < n; i++) good = ch_job_of(parent, ks[i], c.p.shards, sh[i]) >= 0 && (i == 0 || memcmp(cm[i - 1], cm[i], 32) < 0);
 	if (!good) { fprintf(stderr, "check: the round's seed or shards are not its deltas'\n"); goto out; }
 	size_t len;
 	unsigned char *b = slurp_commit(delta, &len, commit);
@@ -1390,14 +1414,14 @@ out:
 
 /* ── verify ─────────────────────────────────────────────────────────────── */
 
-/* contributions are in commit order, so a key's second delta can sit anywhere before */
+/* contributions are in commit order, so a key's delta on the same shard can sit anywhere before */
 static int key_before(const ch_contrib *cs, uint32_t i) {
-	for (uint32_t j = 0; j < i; j++) if (!memcmp(cs[j].key, cs[i].key, 32)) return 1;
+	for (uint32_t j = 0; j < i; j++) if (!memcmp(cs[j].key, cs[i].key, 32) && cs[j].shard == cs[i].shard) return 1;
 	return 0;
 }
 
 /* what a block's head part shows on its own, against the block before it (prev, at
- * h - 1): height, link, difficulty, every contribution (order, name, one a key,
+ * h - 1): height, link, difficulty, every contribution (order, name, one a key a shard,
  * shard, signature, state against its loss), the merged count, the units (the union
  * of its merged trainers', in order: none past the end, the trunk in a trunk round
  * only) and the seed. skip gets each contribution's shard. NULL when it holds. */
@@ -1419,8 +1443,8 @@ static const char *check_head(const char *dir, const ch_config *c, const tr_mode
 		const ch_contrib *x = &cs[i];
 		if (i && memcmp(cs[i - 1].commit, x->commit, 32) >= 0) bad = "deltas out of commit order";
 		else if (!memchr(x->trainer, 0, CH_NAME) || !name_ok(x->trainer)) bad = "bad trainer name";
-		else if (key_before(cs, i)) bad = "two deltas from one key";
-		else if (x->shard != ch_shard(prev, x->key, c->p.shards)) bad = "a delta on a shard it was not given";
+		else if (key_before(cs, i)) bad = "two deltas from one key on one shard";
+		else if (ch_job_of(prev, x->key, c->p.shards, x->shard) < 0) bad = "a delta on a shard it was not given";
 		else if (!sig_ok(x->key, prev, x->commit, x->trainer, x->sig)) bad = "a delta its key did not sign";
 		else if (x->state > CH_MERGED || (x->state != CH_REJECTED) != (hd->parent_loss - x->loss >= hd->difficulty))
 			bad = "a delta's state does not match its loss";
@@ -1658,7 +1682,7 @@ int ch_submit(const char *dir, const char *file, char hex[65], const char **why)
 	float *dl = un ? read_delta(file, hash, parent, m, &c.p, height + 1, un, &nu, &h, NULL, why) : NULL;
 	if (!dl) goto out;
 	free(dl);
-	/* one delta a key a round: the seal would set a second aside anyway, this keeps it off the disk */
+	/* one delta a key a shard a round (up to CH_JOBS shards): the seal would set a second aside anyway, this keeps it off the disk */
 	if (pj(pd, dir, "pending") || !(dd = opendir(pd))) { *why = "no pending directory"; goto out; }
 	struct dirent *e;
 	while ((e = readdir(dd))) {
@@ -1669,7 +1693,7 @@ int ch_submit(const char *dir, const char *file, char hex[65], const char **why)
 		FILE *f = fopen(path, "rb");
 		int got = f && fread(&o, sizeof o, 1, f) == 1;
 		if (f) fclose(f);
-		if (got && !memcmp(o.parent, parent, 32) && !memcmp(o.key, h.key, 32)) { *why = "this key already has a delta in this round"; goto out; }
+		if (got && !memcmp(o.parent, parent, 32) && !memcmp(o.key, h.key, 32) && o.shard == h.shard) { *why = "this key already has a delta on that shard in this round"; goto out; }
 	}
 	sha256_hex(hash, hex);
 	snprintf(name, sizeof name, "pending/%s.dlt", hex);

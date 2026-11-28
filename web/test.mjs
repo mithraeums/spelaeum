@@ -10,7 +10,7 @@
 // and a tab checks a closed round's delta, its verdict the native seal's loss to the bit.
 import { readFile } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { Trainer, newSeed, keyText, seedOf } from './trainer.js';
+import { Trainer, newSeed, keyText, seedOf, JOBS } from './trainer.js';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -36,6 +36,11 @@ try { out = seal(); } catch (e) { out = String(e.stderr || ''); }
 const status = JSON.parse(execFileSync('curl', ['-s', `${url}/status.json`]).toString());
 const mine = status.blocks[0]?.trainers.find((x) => x.key === pk);
 ck(status.height === t0.height + 1 && mine && mine.name === 'tab', `the seal rates it under its key (${mine?.state}, block ${status.height})`);
+// a round with time left (this one is an hour): more jobs on the same block, each on its own shard
+const jobsSent = events.filter(([e, d]) => e === 'sent' && d.height === t0.height).map(([, d]) => d);
+const jobsIn = status.blocks[0]?.trainers.filter((x) => x.key === pk).length;
+ck(jobsSent.length > 1 && jobsSent.length <= JOBS && new Set(jobsSent.map((d) => d.hex)).size === jobsSent.length && jobsIn === jobsSent.length,
+   `a round with time left trains more of it: ${jobsSent.length} jobs sent, ${jobsIn} in the block`);
 const before = m.fs.bytes();
 const t1 = await m.trainOnce();
 ck(t1.height === t0.height + 1 && !events.some(([e, d]) => e === 'log' && /instead/.test(d)), 'a second round advances from the copy\'s own tip');
@@ -103,8 +108,8 @@ await tab3.trainOnce();
 execFileSync(spel, ['close', dir], { stdio: ['ignore', 'ignore', 'pipe'] });
 ck((await m.tip()).phase === 'checking', 'a closed round: /tip says it is being checked');
 await m.sync();
-const checkedBy = await m.checkRound();
-ck(checkedBy === 1, 'the first tab checks the third\'s delta in wasm and its signed verdict is taken');
+const checkedBy = await m.checkRound(), tab3Sent = seen.filter(([e, d]) => e === 'sent' && d.height === t3.height).length;
+ck(tab3Sent > 0 && checkedBy === tab3Sent, `the first tab checks the third's ${tab3Sent} deltas in wasm and its signed verdicts are taken`);
 // spot 1: the seal works the delta out natively anyway, and a verdict a bit off bars its key
 const sealed = spawnSync(spel, ['seal', dir, '--checks', '1', '--spot', '1']).stderr.toString();
 ck(/0 deltas taken from trainers' checks/.test(sealed) && !/barred/.test(sealed) && /passes|short of the difficulty/.test(sealed),
@@ -226,7 +231,7 @@ ck(/0 deltas taken from trainers' checks/.test(sealed) && !/barred/.test(sealed)
 		async removeEntry(name) { if (!files.delete(name)) throw new Error(name); },
 		async *entries() {},
 	};
-	const visit = () => { const v = new Trainer({ url, module, name: 'disk', seed, on: () => {} }); v.store = store; return v; };
+	const visit = () => { const v = new Trainer({ url, module, name: 'disk', seed, on: () => {}, jobs: 1 }); v.store = store; return v; };   // a job a round: two files taking turns
 	const step = (n) => files.has(n) && files.get(n).length >= 32 ? Number(new DataView(files.get(n).buffer, files.get(n).byteOffset).getBigInt64(24, true)) : -1;
 	const ok = (n) => files.has(n + '.ok') && new TextDecoder().decode(files.get(n + '.ok')) === String(files.get(n).length);
 	const A = 'trainers_disk.opt', B = A + '.b', P = 'trainers/disk.opt';
