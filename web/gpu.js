@@ -319,6 +319,9 @@ export function aliased(src, same) {
 	return out + body;
 }
 
+let STAGE = 4 << 20;   // the bytes a put or get moves at a time
+export function setStage(n) { STAGE = n; }   // for the test: small, so a small model goes in pieces
+
 // the device once a page (or test), its 18 pipelines compiled (gpu.h's 17, the big gemm); null when there is none
 export async function openGpu() {
 	if (typeof navigator === 'undefined' || !navigator.gpu || typeof WebAssembly.Suspending !== 'function') return null;
@@ -353,6 +356,7 @@ export function gpuImports(g, mem) {
 	if (!g) return { name: () => 0, new: () => 0, del() {}, put: () => -1, get: () => -1, launch: () => -1, done() {} };
 	const u8 = () => new Uint8Array(mem().buffer);
 	const owned = new Set();
+	let rd = null;   // the staging buffer things come back through, made on the first get
 	const fail = (what) => { if (g && !g.failed) g.failed = what; return -1; };
 	const imp = {
 		name(p, cap) {
@@ -371,24 +375,32 @@ export function gpuImports(g, mem) {
 			return h;
 		}),
 		del(h) { const b = g && g.bufs.get(h); if (b) { flush(g); b.destroy(); g.bufs.delete(h); owned.delete(h); } },
-		put(h, off, src, n) {
+		// the weights and the optimizer go up and come back STAGE bytes at a time through one staging
+		// buffer: whole, each of the four (59 MB on the first chain) took a copy of its own at the end of
+		// a job, and an iPhone tab was killed there
+		put: new WebAssembly.Suspending(async (h, off, src, n) => {
 			const b = g && g.bufs.get(h);
 			if (!b || g.failed || n % 4 || off % 4) return fail('put');
 			flush(g);   // a write lands at once on the queue: what was queued before it must go first
-			g.dev.queue.writeBuffer(b, off, mem().buffer, src, n);
-			return 0;
-		},
+			for (let at = 0; at < n; at += STAGE) {
+				g.dev.queue.writeBuffer(b, off + at, mem().buffer, src + at, Math.min(STAGE, n - at));
+				if (n > STAGE) await g.dev.queue.onSubmittedWorkDone();   // its copy freed before the next
+			}
+			return g.failed ? -1 : 0;
+		}),
 		get: new WebAssembly.Suspending(async (h, off, dst, n) => {
 			const b = g && g.bufs.get(h);
 			if (!b || g.failed || n % 4 || off % 4) return fail('get');
 			flush(g);
-			const st = g.dev.createBuffer({ size: n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-			const e = g.dev.createCommandEncoder();
-			e.copyBufferToBuffer(b, off, st, 0, n);
-			g.dev.queue.submit([e.finish()]);
-			try { await st.mapAsync(GPUMapMode.READ); } catch (x) { st.destroy(); return fail(String(x)); }
-			u8().set(new Uint8Array(st.getMappedRange()), dst);
-			st.unmap(); st.destroy();
+			if (!rd) rd = g.dev.createBuffer({ size: STAGE, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+			for (let at = 0; at < n; at += STAGE) {
+				const k = Math.min(STAGE, n - at), e = g.dev.createCommandEncoder();
+				e.copyBufferToBuffer(b, off + at, rd, 0, k);
+				g.dev.queue.submit([e.finish()]);
+				try { await rd.mapAsync(GPUMapMode.READ, 0, k); } catch (x) { return fail(String(x)); }
+				u8().set(new Uint8Array(rd.getMappedRange(0, k)), dst + at);
+				rd.unmap();
+			}
 			return g.failed ? -1 : 0;
 		}),
 		launch(k, gx, gy, gz, n, ap) {
@@ -440,6 +452,6 @@ export function gpuImports(g, mem) {
 		},
 	};
 	// what a run left behind (an exit mid-job) goes with it
-	imp.done = () => { if (!g) return; flush(g); for (const h of owned) { const b = g.bufs.get(h); if (b) b.destroy(); g.bufs.delete(h); } owned.clear(); };
+	imp.done = () => { if (!g) return; flush(g); if (rd) { rd.destroy(); rd = null; } for (const h of owned) { const b = g.bufs.get(h); if (b) b.destroy(); g.bufs.delete(h); } owned.clear(); };
 	return imp;
 }

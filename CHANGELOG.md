@@ -11,6 +11,8 @@ All notable changes to Spelaeum (`spel`).
 - the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
 
 ### added
+- the chain panel shows what the model writes: the newest block's text beside the starting model's, from the progress page's samples.md
+- a page that went down while training says where it was when it picks up again
 - a progress page on Hugging Face, redrawn by the coordinator after every block (deploy/after.sh, in the dataset's progress/): progress.csv (every block's loss, perplexity, trainers, passed, merged, difficulty and the date it went up), chart.svg and chart-night.svg, and samples.md (the hako engine continues the same words the same way after each block, the starting model last); one commit a block, and a failed one leaves the mirror alone. The README and mithraeum.studio show the chart
 - spel progress DIR [--svg | --svg-night]: that CSV, or the chart, from the blocks' heads
 - the chain panel draws the loss block by block, every block from the progress page (the coordinator's last 64 until it has one)
@@ -23,6 +25,7 @@ All notable changes to Spelaeum (`spel`).
 - a job the GPU fails trains on the CPU in the same round, and the console shows the GPU's whole error
 
 ### fixed
+- an iPhone tab was still reloaded at the end of every GPU job: the weights and optimizer went up to the GPU and came back whole, each of the four (59 MB on the first chain) taking a copy of its own on the way. They move 4 MB at a time through one staging buffer now, and writes to the browser's disk go 4 MB at a time too; in Chrome on the first chain the tab sits at about 640 MB while training (was 1080) and peaks at 833 MB at the end of a job (was 1367)
 - an iPhone tab was reloaded at the end of every job ("a problem occurred"), so it never sent one: the optimizer (118 MB on the first chain) was written into the page's memory with copies on the way. It goes straight to the browser's disk now, two files taking turns, the newer read in place and the one written marked whole last; at the end of a job Chrome's tab peaked 334 MB lower (1346 to 1012 MB) and sits 73 MB lower while training
 - a tab left every block it fetched in the browser's storage, up to 8 whole ones a visit, and a later visit never read them again: a visit now clears what earlier ones left (blocks, another name's optimizer, other chains' folders), keeping the data, genesis and its own optimizer
 - in a private window the data did not fit the browser's storage, its file was cut off without an error and the first start failed ("damaged") before a retry 30 s later: a short write now sends the file to memory at once

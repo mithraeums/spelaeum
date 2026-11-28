@@ -95,6 +95,7 @@ p{margin:0;max-width:62ch}
 .blk.held .m,.blk.held .p{color:var(--dim)}
 .blk .h{color:var(--bright);font-weight:600} .blk .k{color:var(--dim);font-size:12px} .blk .p{text-align:right;color:var(--bright)} .blk .m{min-width:0}
 .curve{margin:4px 0 22px;color:var(--bright)}.curve svg{display:block;width:100%;height:auto;overflow:visible}.curve text{fill:var(--dim);font-family:var(--mono);font-size:11px}.curve .grid{stroke:var(--seam);stroke-width:1}.curve .dot{fill:var(--dim)}.curve .avg{fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round}.curve p{margin:6px 0 0;font-size:12px;color:var(--dim)}
+.said{margin:0 0 22px;font-size:12.5px}.said p{margin:0 0 8px;color:var(--dim)}.said blockquote{margin:0 0 10px;padding:8px 12px;border-left:2px solid var(--seam);font-family:var(--mono);line-height:1.6;color:var(--dim);overflow-wrap:anywhere}.said blockquote b{color:var(--bright);font-weight:400}.said cite{display:block;margin-bottom:4px;font-style:normal;font-size:11px;letter-spacing:.04em}
 .legend{display:flex;flex-wrap:wrap;gap:6px 22px;font-size:12px;color:var(--dim)}
 .legend i{display:inline-block;width:9px;height:9px;border:1px solid var(--bright);margin-right:8px} .legend i.f{background:var(--bright)}
 .steps{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));border-top:1px solid var(--seam)}
@@ -238,6 +239,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
   <h2>The chain is the model.</h2>
   <p>Block 0 is a starting model. Every block after it is a change to the weights and the hash of the block before. Replay it from the bottom and you get the same model, bit for bit. The newest 64, as the coordinator has them:</p>
   <div class="curve" id="curve" hidden></div>
+  <div class="said" id="said" hidden></div>
   <div class="shaft" id="shaft"></div>
   <div class="legend"><span><i class="f"></i>a block with a delta merged</span><span><i></i>held: nothing passed, the model unchanged</span></div>
 </div></section>
@@ -401,14 +403,14 @@ function draw(){
   var ul=$('rounds');ul.textContent='';
   rows.slice(-6).reverse().forEach(function(r){var li=document.createElement('li');r.forEach(function(t){var x=document.createElement('span');x.textContent=t;li.appendChild(x)});ul.appendChild(li)});
 }
-function say(t){what.textContent=t;draw()}
+function say(t){what.textContent=t;draw();try{if(sessionStorage.getItem('spel-run'))sessionStorage.setItem('spel-last',t)}catch(e){}}   // where a page that goes down was
 
 // the chain
 function refresh(){
   fetch('tip',{cache:'no-store'}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(t){
     var o={};t.split('\n').forEach(function(l){var p=l.split(' ');if(p[0])o[p[0]]=p[1]});
     tipT={height:+o.height,seal:+o.seal,now:+o.now,phase:o.phase||''};skew=tipT.now-Date.now()/1000;
-    if(o.files&&/^https:\/\//.test(o.files)&&curveAt!==tipT.height){curveAt=tipT.height;curveFrom(o.files.replace(/\/+$/,''))}
+    if(o.files&&/^https:\/\//.test(o.files)&&curveAt!==tipT.height){curveAt=tipT.height;curveFrom(o.files.replace(/\/+$/,''));saidFrom(o.files.replace(/\/+$/,''))}
   }).catch(function(){tipT=null});
   fetch('status.json',{cache:'no-store'}).then(function(r){return r.ok?r.json():Promise.reject()}).then(chain)
     .catch(function(){$('s-note').textContent='the coordinator is not answering; trying again in 20 s'});
@@ -420,6 +422,23 @@ function curveFrom(base){
   fetch(base+'/progress/progress.csv',{cache:'no-store'}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(t){
     var rows=[];t.trim().split('\n').slice(1).forEach(function(l){var c=l.split(',');if(c.length>2&&isFinite(+c[2]))rows.push({h:+c[0],loss:+c[2]})});
     if(rows.length>1){curveRows=rows;drawCurve(rows,'every block since the starting model')}}).catch(function(){});
+}
+// what the model writes: the box continues the same words the same way after each block (progress/samples.md,
+// hakm in after.sh); the newest block's beside the starting model's
+function saidFrom(base){
+  fetch(base+'/progress/samples.md',{cache:'no-store'}).then(function(r){return r.ok?r.text():Promise.reject()}).then(function(t){
+    var un=function(x){return x.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,'&')};
+    var w=/^The words: "(.*)"$/m.exec(t),words=w?un(w[1]):'',got=[];
+    t.split(/\n## /).slice(1).forEach(function(sec){var h=sec.split('\n')[0],q=/^> (.*)$/m.exec(sec);if(q)got.push({h:h.replace(/ · \d{4}-.*$/,''),text:un(q[1])})});
+    if(got.length<2)return;
+    var c=$('said'),shown=[got[0],got[got.length-1]];c.textContent='';
+    var p=document.createElement('p');p.textContent='What it writes, given the same words after every block:';c.appendChild(p);
+    shown.forEach(function(g){var b=document.createElement('blockquote'),ci=document.createElement('cite'),k=document.createElement('b');
+      ci.textContent=g.h;b.appendChild(ci);var rest=g.text;
+      if(words&&rest.indexOf(words)===0){k.textContent=words;b.appendChild(k);rest=rest.slice(words.length)}
+      b.appendChild(document.createTextNode(rest));c.appendChild(b)});
+    var a=document.createElement('a');a.href=base.replace(/\/resolve\/([^/]+)$/,'/tree/$1')+'/progress';a.textContent='Hugging Face';a.target='_blank';a.rel='noopener';
+    var e=document.createElement('p');e.textContent='Every block\'s, and the numbers behind the chart, are on ';e.appendChild(a);e.appendChild(document.createTextNode('.'));c.appendChild(e);c.hidden=false}).catch(function(){});
 }
 function drawCurve(rows,what){
   var W=720,H=200,L=44,R=8,T=10,B=24,lo=1e9,hi=-1e9,n=rows.length,avg=[];
@@ -603,8 +622,9 @@ setInterval(function(){
 // from) picks up again on its own, at most 3 times in 10 minutes so a page that keeps going
 // down stops; this tab only (sessionStorage), and stop ends it
 function run(v){try{if(v)sessionStorage.setItem('spel-run',v);else sessionStorage.removeItem('spel-run')}catch(e){}}
-(function(){var was=null,ts=[];try{was=sessionStorage.getItem('spel-run');ts=JSON.parse(sessionStorage.getItem('spel-resumed')||'[]')}catch(e){}
+(function(){var was=null,ts=[],at='';try{was=sessionStorage.getItem('spel-run');ts=JSON.parse(sessionStorage.getItem('spel-resumed')||'[]');at=sessionStorage.getItem('spel-last')||''}catch(e){}
   if(!was)return;var now=Date.now();ts=ts.filter(function(t){return now-t<600000});
+  if(at)log('note','the page went down at: '+at);
   if(ts.length>=3){run(null);log('note','the page went down 3 times in 10 minutes while training: press start to try again');return}
   ts.push(now);try{sessionStorage.setItem('spel-resumed',JSON.stringify(ts))}catch(e){}
   if(was==='con')openCon();

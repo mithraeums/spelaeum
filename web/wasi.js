@@ -10,6 +10,7 @@
 const OK = 0, BADF = 8, EXIST = 20, INVAL = 28, ISDIR = 31, NOENT = 44, NOSYS = 52, NOTDIR = 54, NOTEMPTY = 55;
 const DIR = 3, REG = 4, CHR = 2;
 const ROOT = '/c';
+const PIECE = 4 << 20;   // the bytes a write to a disk file hands the browser at a time
 
 export class Fs {
 	// spare: a disk file (a sync access handle) a path takes when the C makes it, so what it
@@ -135,7 +136,7 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 					const f = fs.files.get(d.path);
 					if (d.append) d.pos = f.size;
 					const end = d.pos + l;
-					if (f.disk) f.disk.write(b, { at: d.pos });
+					if (f.disk) for (let o = 0; o < l; o += PIECE) f.disk.write(b.subarray(o, o + PIECE), { at: d.pos + o });   // a piece at a time: the browser may copy what it is handed
 					else {
 						if (end > f.data.length) { const g = new Uint8Array(Math.max(end, f.data.length * 2, 4096)); g.set(f.data.subarray(0, f.size)); f.data = g; }
 						f.data.set(b, d.pos);
