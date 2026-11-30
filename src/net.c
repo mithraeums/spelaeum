@@ -639,17 +639,19 @@ int net_serve_checked(const char *dir, const char *bind_addr, int port, int roun
 		}
 		long long now = (long long)time(NULL);
 		int closed = access(rp, F_OK) == 0;
-		if (v.need > 0 && !closed && now >= seal) {   /* close the round, and let trainers check it */
+		/* rule 3 judges the round as one, from no delta's own loss: no round closed for checks */
+		int need = v.need > 0 && (closed || ch_rule_next(dir) < 3) ? v.need : 0;
+		if (need > 0 && !closed && now >= seal) {   /* close the round, and let trainers check it */
 			int cr = ch_close(dir);
 			if (cr == 0) { seal = now + v.check_s; fprintf(stderr, "serve: the round is closed, checked until the block or %d s\n", v.check_s); continue; }
 			if (cr < 0) fprintf(stderr, "serve: could not close the round\n");
 			seal = now + round_s;
-		} else if (now >= seal || (v.need > 0 && closed && all_checked(dir, v.need))) {
+		} else if (now >= seal || (need > 0 && closed && all_checked(dir, need))) {
 			/* uploads still arriving land in the next round, or are stale there and set aside */
-			int taken = 0, sr = v.need > 0 ? ch_seal_checked(dir, v.need, v.spot, &taken) : ch_seal(dir);
+			int taken = 0, sr = need > 0 ? ch_seal_checked(dir, need, v.spot, &taken) : ch_seal(dir);
 			if (sr < 0) fprintf(stderr, "serve: the seal failed, the round's deltas stay pending\n");
 			else if (sr == 0 && after) { if (hook) owed = 1; else hook = run_after(after, dir, ls); }
-			if (sr == 0 && v.need > 0) fprintf(stderr, "serve: %d deltas taken from trainers' checks\n", taken);
+			if (sr == 0 && need > 0) fprintf(stderr, "serve: %d deltas taken from trainers' checks\n", taken);
 			if (access(rp, F_OK) == 0) remove(rp);
 			seal = (long long)time(NULL) + round_s;
 		}

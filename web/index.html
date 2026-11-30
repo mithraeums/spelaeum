@@ -252,10 +252,10 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
     <li><b>Deal</b>The last block's hash and your name pick your slice of the data. Nobody chooses their own.</li>
     <li><b>Train</b>Your machine runs a training job on that slice. As many steps as it can manage.</li>
     <li><b>Send</b>Your result goes in before the round closes. Nobody sees anyone else's until it does.</li>
-    <li><b>Check</b>All the results together pick the test text. Other trainers check yours on it, each check signed. It has to cut the loss.</li>
-    <li><b>Merge</b>Every result that passes is merged into the block, and the block records who trained it.</li>
+    <li><b>Check</b>All the results together pick the test text. The round is judged as one: the mean of its results has to cut the loss on every part of that text, not by luck on a few.</li>
+    <li><b>Merge</b>Each result that the mean is worse without goes into the block, and the block records who trained it. One that adds nothing earns nothing.</li>
   </ol>
-  <p class="note">The coordinator keeps the clock and spot-checks the checkers: a key that signs a wrong loss stops checking. Anyone can replay the whole chain and re-run every block's loss, so nobody can fake a block.</p>
+  <p class="note">The coordinator keeps the clock and judges the round. Anyone can replay the whole chain and re-run every block's loss, so nobody can fake a block.</p>
 </div></section>
 
 <section class="panel" id="join"><div class="in gut">
@@ -269,7 +269,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
   --url https://spelaeum.mithraeum.studio --bind 0.0.0.0</pre></section>
     <section><h3>A GPU</h3><span class="tag">works today</span><p>WebGPU in this tab where the browser has it (Chrome and Edge), OpenCL in the CLI with <code>make GPU=1</code>. Where most of the power is.</p></section>
   </div>
-  <p class="note">Waiting trainers check each other's work, about a hundredth of a job each, so the coordinator stays a small machine. The data, the model and the blocks download from the mirror on <a href="https://huggingface.co/datasets/mithraeum/spelaeum">Hugging Face</a>.</p>
+  <p class="note">The data, the model and the blocks download from the mirror on <a href="https://huggingface.co/datasets/mithraeum/spelaeum">Hugging Face</a>.</p>
 </div></section>
 
 <section class="panel" id="credit"><div class="in gut">
@@ -472,7 +472,7 @@ function chain(st){
   function flush(){if(!run.length)return;var n=0;run.forEach(function(b){n+=b.trainers.length});
     var a=run[0],z=run[run.length-1];
     row(' held',[['h','#'+a.height],['k',a.kind],
-      ['m',(run.length>1?'held '+run.length+' rounds since #'+z.height+': ':'held: ')+'model unchanged, '+jobs(n)+' short of the bar'],['p',ppl(a.loss)]]);run=[]}
+      ['m',(run.length>1?'held '+run.length+' rounds since #'+z.height+': ':'held: ')+'model unchanged, '+jobs(n)+' left out'],['p',ppl(a.loss)]]);run=[]}
   bl.forEach(function(b){
     var merged=0,all=b.trainers?b.trainers.length:0;
     (b.trainers||[]).forEach(function(x){if(x.state==='merged')merged++});
@@ -501,8 +501,8 @@ function settle(d){   /* the round before this one: what its block made of this 
     if((r.n||1)===1){
       if(dm>0){r[1]='merged into the block';r[2]='✓'}
       else if(dp>0){r[1]='passed, the merge went without it';r[2]='·'}
-      else if(dr>0){r[1]='did not cut the loss enough';r[2]='–'}}
-    else if(dp+dr>0){r[1]=[dm?dm+' of '+r.n+' merged':'',dp-dm>0?(dp-dm)+' passed without the merge':'',dr>0?dr+' short of the bar':''].filter(Boolean).join(', ');r[2]=dm?'✓':dp?'·':'–'}}
+      else if(dr>0){r[1]='left out of the block';r[2]='–'}}
+    else if(dp+dr>0){r[1]=[dm?dm+' of '+r.n+' merged':'',dp-dm>0?(dp-dm)+' passed without the merge':'',dr>0?dr+' left out':''].filter(Boolean).join(', ');r[2]=dm?'✓':dp?'·':'–'}}
   last={passed:d.passed||0,merged:d.merged||0,refused:d.refused||0};
 }
 function onEvent(ev,d){

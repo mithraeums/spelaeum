@@ -39,6 +39,8 @@ static void usage(void) {
 		"                         [--experts N (0)]  each job trains N of every layer's experts, the rest\n"
 		"                                            frozen (a model with experts; 0 trains every weight)\n"
 		"                         [--trunk N (0)]    with --experts: every Nth block trains the trunk\n"
+		"                         [--rule N (3)]     3: each round judged as one, its block the mean of its\n"
+		"                                            deltas, merged when its gain is sure; 0: each delta alone\n"
 		"                                            (attention, routers) instead, experts frozen\n"
 		"       spel train  DIR --name NAME      train on the shard the tip gives this key; NAME labels it\n"
 		"                         [--key FILE]       the key (~/.spel/key, made when there is none)\n"
@@ -165,7 +167,7 @@ int main(int argc, char **argv) {
 	int need = 0, spot = 8, window = NET_CHECK_WINDOW, per_addr = NET_PER_ADDR;
 	int first = 3;
 	if (!strcmp(cmd, "mirror")) { if (argc < 4) { usage(); return 2; } out = argv[3]; first = 4; }
-	ch_params p = { 64, 200, 8, 3e-4f, 32, 0.002, 4096, 0, 0 };
+	ch_params p = { 64, 200, 8, 3e-4f, 32, 0.002, 4096, 0, 0, 3 };   /* a new chain: rule 3 */
 	int full = 0, niceness = 19, loop = 0, job = 0, jobs = CH_JOBS, port = NET_PORT, round_s = 600, progress_svg = 0;
 	long keep = 64;
 	for (int i = first; i < argc; i++) {
@@ -199,6 +201,7 @@ int main(int argc, char **argv) {
 		else if (OPT("--difficulty")) p.difficulty = atof(v);
 		else if (OPT("--experts")) p.experts = atoi(v);
 		else if (OPT("--trunk")) p.trunk = atoi(v);
+		else if (OPT("--rule")) p.rule = atoi(v);
 		else if (OPT("--threads")) setenv("HAKM_THREADS", v, 1);
 		else if (!strcmp(a, "--cpu")) tr_use_gpu(0);
 		else if (OPT("--nice")) niceness = atoi(v);

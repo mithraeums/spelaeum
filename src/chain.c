@@ -110,7 +110,8 @@ static void params_text(const ch_params *p, char *out, size_t cap) {
 	int k = snprintf(out, cap, "shards %d\nstripe %d\nsteps %d\nbatch %d\nlr %.9g\neval %d\ndifficulty %.17g\n",
 	                 p->shards, p->stripe, p->steps, p->batch, (double)p->lr, p->eval_windows, p->difficulty);
 	if (p->experts > 0 && k > 0 && (size_t)k < cap) k += snprintf(out + k, cap - (size_t)k, "experts %d\n", p->experts);
-	if (p->trunk > 0 && k > 0 && (size_t)k < cap) snprintf(out + k, cap - (size_t)k, "trunk %d\n", p->trunk);
+	if (p->trunk > 0 && k > 0 && (size_t)k < cap) k += snprintf(out + k, cap - (size_t)k, "trunk %d\n", p->trunk);
+	if (p->rule > 0 && k > 0 && (size_t)k < cap) snprintf(out + k, cap - (size_t)k, "rule %d\n", p->rule);
 }
 
 /* genesis = sha256(params text, data hash, sha256 of genesis.mlf2) */
@@ -150,10 +151,11 @@ int ch_load_config(const char *dir, ch_config *c) {
 		else if (!strcmp(key, "stripe")) { c->p.stripe = atoi(val); got |= 256; }
 		else if (!strcmp(key, "experts")) c->p.experts = atoi(val);
 		else if (!strcmp(key, "trunk")) c->p.trunk = atoi(val);
+		else if (!strcmp(key, "rule")) c->p.rule = atoi(val);
 	}
 	fclose(f);
 	if (ver != CH_VERSION || got != 511 || c->p.shards < 2 || c->p.stripe < 4 || c->p.steps < 1 || c->p.batch < 1 || c->p.eval_windows < 1 ||
-	    c->p.experts < 0 || c->p.trunk < 0 || (c->p.trunk && !c->p.experts)) {
+	    c->p.experts < 0 || c->p.trunk < 0 || (c->p.trunk && !c->p.experts) || (c->p.rule != 0 && c->p.rule != 3)) {
 		fprintf(stderr, "chain: %s is not a chain this build reads (version %d)\n", path, ver);
 		return -1;
 	}
@@ -418,28 +420,51 @@ double ch_retarget(double d, int ncontrib, int npassed, int rule) {
 	return d < 1e-6 ? 1e-6 : d;
 }
 
-/* The difficulty rule a block is held to (ch_retarget). Rule 1 settled where half the jobs
- * were refused; rule 2 where about nine in ten pass. A chain listed here switches at its
- * height, so every block before it still checks out; any other chain is on rule 2 from
- * block 1. The first chain, sealed under rule 1 to block 63, switches at block 64. */
-static struct { unsigned char genesis[32]; uint64_t at; } switches[8];
+/* The rule a block is held to. Rule 1 retargeted the difficulty to where half the jobs were
+ * refused, rule 2 to where about nine in ten pass (ch_retarget); under both each delta is judged
+ * alone. Rule 3 judges the round: the block is the mean of its deltas, each kept when the mean
+ * without it is worse, and it merges when its gain clears the difficulty and is sure across its
+ * windows (sure_gain). A chain listed here switches at its heights, so every block before still
+ * checks out; any other chain is on rule 2 from block 1, or rule 3 when its config says so. The
+ * first chain, sealed under rule 1 to block 63, is on rule 2 from block 64 and rule 3 from
+ * CH_RULE3_FIRST: from block 112 its 30-step jobs, each judged on 32 windows, passed on luck,
+ * every one of four measured on 512 windows made the loss worse (0.0016 to 0.0037), and the
+ * mean of the same four made it better by 0.0046 */
+#define CH_RULE3_FIRST 136
+static struct { unsigned char genesis[32]; uint64_t at, at3; } switches[8];
 static int nswitch = -1;
 static void switches_load(void) {
 	if (nswitch >= 0) return;
 	nswitch = 0;
-	if (!unhex("a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9", switches[0].genesis)) { switches[0].at = 64; nswitch = 1; }
+	if (!unhex("a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9", switches[0].genesis)) {
+		switches[0].at = 64; switches[0].at3 = CH_RULE3_FIRST; nswitch = 1;
+	}
 }
-void ch_rule_switch(const unsigned char genesis[32], uint64_t at) {
+static int switch_at(const unsigned char genesis[32]) {
 	switches_load();
 	int i = 0;
 	while (i < nswitch && memcmp(switches[i].genesis, genesis, 32)) i++;
-	if (i == nswitch) { if (nswitch == (int)(sizeof switches / sizeof *switches)) return; nswitch++; }
-	memcpy(switches[i].genesis, genesis, 32); switches[i].at = at;
+	if (i == nswitch) {
+		if (nswitch == (int)(sizeof switches / sizeof *switches)) return -1;
+		memset(&switches[nswitch], 0, sizeof switches[nswitch]);
+		memcpy(switches[nswitch].genesis, genesis, 32);
+		nswitch++;
+	}
+	return i;
 }
+void ch_rule_switch(const unsigned char genesis[32], uint64_t at) { int i = switch_at(genesis); if (i >= 0) switches[i].at = at; }
+void ch_rule3_switch(const unsigned char genesis[32], uint64_t at) { int i = switch_at(genesis); if (i >= 0) switches[i].at3 = at; }
 int ch_rule(const unsigned char genesis[32], uint64_t height) {
 	switches_load();
-	for (int i = 0; i < nswitch; i++) if (!memcmp(switches[i].genesis, genesis, 32)) return height >= switches[i].at ? 2 : 1;
+	for (int i = 0; i < nswitch; i++)
+		if (!memcmp(switches[i].genesis, genesis, 32)) return switches[i].at3 && height >= switches[i].at3 ? 3 : height >= switches[i].at ? 2 : 1;
 	return 2;
+}
+static int rule_of(const ch_config *c, uint64_t height) { return c->p.rule >= 3 ? 3 : ch_rule(c->genesis, height); }
+int ch_rule_next(const char *dir) {
+	ch_config c; uint64_t h; unsigned char tip[32];
+	if (ch_load_config(dir, &c) || ch_tip(dir, &h, tip)) return -1;
+	return rule_of(&c, h + 1);
 }
 
 float ch_lr(const ch_config *c, uint64_t height) {
@@ -487,15 +512,48 @@ static int pick_windows(const unsigned char seed[32], const ch_ids *d, int shard
  * of memory or a window is bad. The callers change the weights through a pointer
  * they already hold; il_new reads them through tr_params, which drops the
  * trainer's transposed copies first. */
-static double eval_loss(tr_model *m, const ch_ids *d, const int64_t *at, int n, int T) {
+/* the model's loss on n windows, in the integer pass; each window's own NLL into each (may be NULL) */
+static double eval_each(tr_model *m, const ch_ids *d, const int64_t *at, int n, int T, int64_t *each) {
 	int *w = malloc((size_t)n * (T + 1) * sizeof(int) + 1);   /* the windows side by side */
 	int64_t *pos = malloc((size_t)n * sizeof *pos + 1), nll = 0;
 	il_model *I = NULL;
 	int bad = !w || !pos;
 	for (int i = 0; !bad && i < n; i++) { pos[i] = (int64_t)i * (T + 1); bad = ids_read(d, at[i], T + 1, w + pos[i]); }
-	if (!bad) { I = il_new(m); bad = !I || il_nll(I, w, pos, n, T, &nll); }
+	if (!bad) { I = il_new(m); bad = !I || il_nll_each(I, w, pos, n, T, &nll, each); }
 	il_free(I); free(w); free(pos);
 	return bad ? -1 : il_nats(nll, (int64_t)n * T);
+}
+static double eval_loss(tr_model *m, const ch_ids *d, const int64_t *at, int n, int T) { return eval_each(m, d, at, n, T, NULL); }
+
+/* rule 3: a gain the windows share, not one a few of them carry. With x the parent's NLL less
+ * the block's on each window, its mean at least twice its standard error (t >= 2: a block that
+ * changed nothing clears it about one round in 40), in integers so every machine agrees. On
+ * the first chain the mean of four jobs scored t 2.9 and 3.1, the best of them alone 0.8 and 1.6 */
+static int sure_gain(const int64_t *pe, const int64_t *ne, int n) {
+	if (n < 2) return 0;
+	__int128 s1 = 0, s2 = 0;
+	for (int i = 0; i < n; i++) { __int128 x = (__int128)pe[i] - ne[i]; s1 += x; s2 += x * x; }
+	return s1 > 0 && (__int128)(n - 1) * s1 * s1 >= 4 * ((__int128)n * s2 - s1 * s1);
+}
+
+/* rule 3: p = base + x on unit u, x in the whole model's layout (p = base there when x is NULL) */
+static void unit_set(const tr_model *m, int moe, uint32_t u, float *p, const float *base, const float *x) {
+	size_t len, off = unit_at(m, moe, u, &len);
+	if (!x) memcpy(p + off, base + off, len * sizeof(float));
+	else for (size_t j = 0; j < len; j++) p[off + j] = base[off + j] + x[off + j];
+}
+/* rule 3: the mean in x on its units, packed and unpacked as a block would carry it, then its
+ * loss with the model at base + x (and each window's NLL into each, may be NULL); the model is
+ * left at base. qb/qcap: a packing buffer, grown here. The loss, or -1 */
+static double measure_mean(tr_model *m, int moe, const uint32_t *un, int nu, float *x, signed char **qb, size_t *qcap,
+                           float *p, const float *base, const ch_ids *d, const int64_t *at, int nw, int T, int64_t *each) {
+	size_t need = q8_units_len(m, moe, un, nu);
+	if (need + 1 > *qcap) { signed char *q = realloc(*qb, need + 1); if (!q) return -1; *qb = q; *qcap = need + 1; }
+	if (q8_pack_units(m, moe, un, nu, x, *qb) || q8_unpack_units(m, moe, un, nu, *qb, x)) return -1;
+	apply(m, moe, un, nu, p, base, x);
+	double l = eval_each(m, d, at, nw, T, each);
+	apply(m, moe, un, nu, p, base, NULL);
+	return l;
 }
 
 /* ── tip and blocks ─────────────────────────────────────────────────────── */
@@ -601,7 +659,7 @@ static uint64_t kind_before(const ch_params *cp, uint64_t b) {
 }
 /* the difficulty block h+1 must meet: retargeted from the last block of its kind, or the config's */
 static int next_difficulty(const char *dir, const ch_config *c, uint64_t h, double *d) {
-	int rule = ch_rule(c->genesis, h + 1);
+	int rule = rule_of(c, h + 1);
 	h = kind_before(&c->p, h + 1);
 	if (h == 0) { *d = c->p.difficulty; return 0; }
 	char path[PATHN];
@@ -625,8 +683,8 @@ static tr_model *load_tip(const char *dir, void **tok, size_t *tlen, int *eos) {
 int ch_init(const char *dir, const char *model, const char *opt, const char *data, const ch_params *p) {
 	char path[PATHN], txt[512], hx[65], hx2[65];
 	if (p->shards < 2 || p->stripe < 4 || p->steps < 1 || p->batch < 1 || p->eval_windows < 1 || !(p->lr > 0) || !(p->difficulty > 0) ||
-	    p->experts < 0 || p->trunk < 0 || (p->trunk && !p->experts)) {
-		fprintf(stderr, "chain: shards >= 2, stripe >= 4, steps, batch and eval >= 1, lr and difficulty > 0, experts >= 0, trunk >= 0 and only with experts\n");
+	    p->experts < 0 || p->trunk < 0 || (p->trunk && !p->experts) || (p->rule != 0 && p->rule != 3)) {
+		fprintf(stderr, "chain: shards >= 2, stripe >= 4, steps, batch and eval >= 1, lr and difficulty > 0, experts >= 0, trunk >= 0 and only with experts, rule 3 or none\n");
 		return -1;
 	}
 	/* the model first: one that cannot carry the chain leaves nothing behind */
@@ -1136,6 +1194,7 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	size_t np = m ? tr_n_params(m) : 0;
 	pend *ps = NULL;
 	float *base = NULL, *sum = NULL, *use = NULL, *keep = NULL;
+	int64_t *pe = NULL, *ne = NULL;   /* rule 3: the parent's and the block's NLL on each window */
 	signed char *qb = NULL;   /* the block's floats, packed */
 	size_t ql = 0;
 	int64_t *at = NULL;
@@ -1166,12 +1225,14 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 
 	float *p = tr_params(m);
 	memcpy(base, p, np * sizeof(float));
-	double pl = eval_loss(m, &d, at, c.p.eval_windows, T);
+	int rule = rule_of(&c, height + 1), nw = c.p.eval_windows;
+	if (rule >= 3 && (!(pe = malloc((size_t)nw * sizeof *pe)) || !(ne = malloc((size_t)nw * sizeof *ne)))) goto out;
+	double pl = eval_each(m, &d, at, nw, T, pe);
 	if (pl < 0) goto out;
-	fprintf(stderr, "seal: height %llu -> %llu, %d deltas, difficulty %.5f, parent loss %.4f on %d windows\n",
-	        (unsigned long long)height, (unsigned long long)height + 1, k, diff, pl, c.p.eval_windows);
+	fprintf(stderr, "seal: height %llu -> %llu, %d deltas, difficulty %.5f, parent loss %.4f on %d windows%s\n",
+	        (unsigned long long)height, (unsigned long long)height + 1, k, diff, pl, nw, rule >= 3 ? ", the round judged as one" : "");
 	int passed = 0, best = -1;
-	for (int i = 0; i < k; i++) {
+	for (int i = 0; rule < 3 && i < k; i++) {
 		ch_dhead h; const char *why;
 		float *dl = read_delta(ps[i].path, ps[i].c.commit, parent, m, &c.p, height + 1, un, &nu, &h, NULL, &why);
 		if (!dl) goto out;
@@ -1207,11 +1268,103 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 		free(dl);
 	}
 
-	/* the block's delta: per unit, the mean of the passes that carry it (one carrier: its
-	 * floats as they are), when that beats the best one alone */
 	double nl = pl;
 	size_t nd = 0;
-	if (passed) {
+	int have = 0;   /* a delta for the block: use, its units bu (nb of them) */
+	if (rule >= 3) {
+		/* every delta summed per unit; then what each adds: the mean's loss without it, less
+		 * the mean's. A delta the mean is no worse without is refused, the rest make the block,
+		 * and it merges when its gain clears the difficulty and is sure across the windows. A
+		 * delta's loss in the block is the parent's less what it adds, so its cut is that */
+		double *adds = calloc((size_t)k, sizeof *adds);
+		if (!adds) goto out;
+		int bad = 0;
+		for (int i = 0; !bad && i < k; i++) {
+			ch_dhead h; const char *why;
+			float *dl = read_delta(ps[i].path, ps[i].c.commit, parent, m, &c.p, height + 1, un, &nu, &h, NULL, &why);
+			if (!dl) { bad = 1; break; }
+			apply(m, moe, un, nu, sum, NULL, dl);
+			for (int q = 0; q < nu; q++) cnt[un[q]]++;
+			free(dl);
+		}
+		/* sum becomes the mean in place, in the model's layout: no second copy, so the seal fits
+		   the box it runs on (the model, its base, this, one delta at a time) */
+		for (int u = 0; !bad && u < nall; u++) {
+			if (!cnt[u]) continue;
+			size_t len, off = unit_at(m, moe, (uint32_t)u, &len);
+			for (size_t j = 0; j < len; j++) sum[off + j] /= (float)cnt[u];
+		}
+		/* the mean of all, then of all but each, put straight into the model to be measured */
+		double la = pl;
+		if (!bad) {
+			for (int u = 0; u < nall; u++) if (cnt[u]) unit_set(m, moe, (uint32_t)u, p, base, sum);
+			la = eval_loss(m, &d, at, nw, T);
+			for (int u = 0; u < nall; u++) if (cnt[u]) unit_set(m, moe, (uint32_t)u, p, base, NULL);
+			if (la < 0) bad = 1;
+		}
+		for (int i = 0; !bad && i < k; i++) {
+			double lw = pl;   /* the mean of the others; with no others, the parent */
+			if (k > 1) {
+				ch_dhead h; const char *why;
+				float *dl = read_delta(ps[i].path, ps[i].c.commit, parent, m, &c.p, height + 1, un, &nu, &h, NULL, &why);
+				if (!dl) { bad = 1; break; }
+				for (int u = 0; u < nall; u++) if (cnt[u]) unit_set(m, moe, (uint32_t)u, p, base, sum);
+				size_t pos = 0, len;
+				for (int q = 0; q < nu; q++, pos += len) {   /* its units: the mean of the others there */
+					size_t off = unit_at(m, moe, un[q], &len);
+					int n = cnt[un[q]];
+					for (size_t j = 0; j < len; j++)
+						p[off + j] = n > 1 ? base[off + j] + ((float)n * sum[off + j] - dl[pos + j]) / (float)(n - 1) : base[off + j];
+				}
+				free(dl);   /* before the measure: on a small box the delta and the integer pass do not both fit */
+				lw = eval_loss(m, &d, at, nw, T);
+				for (int u = 0; u < nall; u++) if (cnt[u]) unit_set(m, moe, (uint32_t)u, p, base, NULL);
+				if (lw < 0) { bad = 1; break; }
+			}
+			adds[i] = lw - la;
+		}
+		int kept = 0;
+		for (int i = 0; !bad && i < k; i++) {
+			if (adds[i] > 0) { kept++; continue; }
+			ch_dhead h; const char *why;   /* out of the mean: it is not in the block */
+			float *dl = read_delta(ps[i].path, ps[i].c.commit, parent, m, &c.p, height + 1, un, &nu, &h, NULL, &why);
+			if (!dl) { bad = 1; break; }
+			size_t pos = 0, len;
+			for (int q = 0; q < nu; q++, pos += len) {
+				size_t off = unit_at(m, moe, un[q], &len);
+				int n = cnt[un[q]]--;
+				for (size_t j = 0; j < len; j++) sum[off + j] = n > 1 ? ((float)n * sum[off + j] - dl[pos + j]) / (float)(n - 1) : 0.0f;
+			}
+			free(dl);
+		}
+		double lk = pl;
+		int merge = 0, nm = 0;
+		if (!bad && kept) {   /* what is left, packed forward in place (units in order: w never passes off), measured on each window */
+			size_t w = 0, len;
+			for (int u = 0; u < nall; u++) {
+				if (!cnt[u]) continue;
+				size_t off = unit_at(m, moe, (uint32_t)u, &len);
+				memmove(sum + w, sum + off, len * sizeof(float));
+				um[nm++] = (uint32_t)u; w += len;
+			}
+			if (nm && (lk = measure_mean(m, moe, um, nm, sum, &qb, &ql, p, base, &d, at, nw, T, ne)) < 0) bad = 1;
+			merge = !bad && nm > 0 && pl - lk >= diff && sure_gain(pe, ne, nw);
+		}
+		if (bad) { free(adds); goto out; }
+		for (int i = 0; i < k; i++) {
+			ps[i].c.loss = pl - adds[i];
+			ps[i].c.state = merge && adds[i] > 0 ? CH_MERGED : CH_REJECTED;
+			passed += ps[i].c.state == CH_MERGED;
+			fprintf(stderr, "  %-20s shard %3u  adds %+.4f  %s\n", ps[i].c.trainer, ps[i].c.shard, adds[i],
+			        ps[i].c.state == CH_MERGED ? "merged" : adds[i] > 0 ? "held with the block" : "the mean is no worse without it");
+		}
+		fprintf(stderr, "  mean of %d: loss %.4f, cut %+.4f, %s\n", kept, kept ? lk : pl, kept ? pl - lk : 0.0,
+		        merge ? "sure across the windows: merged" : !kept ? "nothing to merge" : pl - lk < diff ? "short of the difficulty" : "not sure across the windows: held");
+		free(adds);
+		if (merge) { use = sum; bu = um; nb = nm; nl = lk; have = 1; }
+	} else if (passed) {
+	/* the block's delta: per unit, the mean of the passes that carry it (one carrier: its
+	 * floats as they are), when that beats the best one alone */
 		ch_dhead h; const char *why;
 		keep = read_delta(ps[best].path, ps[best].c.commit, parent, m, &c.p, height + 1, ub, &nb, &h, NULL, &why);
 		if (!keep) goto out;
@@ -1237,6 +1390,9 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 		}
 		for (int i = 0; i < k; i++)
 			if (ps[i].c.state == CH_PASSED && (use == sum || i == best)) ps[i].c.state = CH_MERGED;
+		have = 1;
+	}
+	if (have) {
 		/* packed for the block. Packing what was unpacked gives the same floats (chain.h), so the
 		   best alone stays its trainer's floats; unpacked again anyway, so the model is the block */
 		ql = q8_units_len(m, moe, bu, nb);
@@ -1289,12 +1445,12 @@ static int seal(const char *dir, int need, int spot, int *taken) {
 	char hx[65];
 	sha256_hex(bhash, hx);
 	fprintf(stderr, "seal: block %llu %.16s, %u of %d merged, loss %.4f -> %.4f, next difficulty %.5f%s\n",
-	        (unsigned long long)bh.height, hx, bh.nmerged, k, pl, nl, ch_retarget(diff, k, passed, ch_rule(c.genesis, bh.height + 1)),
+	        (unsigned long long)bh.height, hx, bh.nmerged, k, pl, nl, ch_retarget(diff, k, passed, rule_of(&c, bh.height + 1)),
 	        c.p.trunk > 0 ? trunk_round(&c.p, bh.height) ? " for trunk rounds" : " for expert rounds" : "");
 	rc = 0;
 out:
 	if (dd) closedir(dd);
-	free(ps); free(base); free(sum); free(keep); free(qb); free(at); free(skip); free(commits); free(blob);
+	free(ps); free(base); free(sum); free(keep); free(pe); free(ne); free(qb); free(at); free(skip); free(commits); free(blob);
 	free(un); free(ub); free(um); free(cnt); free(ck); free(br);
 	tr_free(m); ids_close(&d);
 	return rc;
@@ -1431,7 +1587,7 @@ static const char *check_head(const char *dir, const ch_config *c, const tr_mode
 	unsigned char (*cm)[32] = malloc((size_t)hd->ncontrib * 32 + 1), *mark = malloc((size_t)nall), seed[32];
 	uint32_t *un = nu > 0 ? malloc((size_t)nu * sizeof *un) : NULL;
 	const char *bad = NULL;
-	int merged = 0;
+	int merged = 0, rule = rule_of(c, h);
 	double want = 0;
 	if (!cm || !mark || !un) bad = "out of memory";
 	else if (hd->height != h) bad = "wrong height";
@@ -1446,12 +1602,16 @@ static const char *check_head(const char *dir, const ch_config *c, const tr_mode
 		else if (key_before(cs, i)) bad = "two deltas from one key on one shard";
 		else if (ch_job_of(prev, x->key, c->p.shards, x->shard) < 0) bad = "a delta on a shard it was not given";
 		else if (!sig_ok(x->key, prev, x->commit, x->trainer, x->sig)) bad = "a delta its key did not sign";
-		else if (x->state > CH_MERGED || (x->state != CH_REJECTED) != (hd->parent_loss - x->loss >= hd->difficulty))
+		else if (rule < 3 && (x->state > CH_MERGED || (x->state != CH_REJECTED) != (hd->parent_loss - x->loss >= hd->difficulty)))
 			bad = "a delta's state does not match its loss";
+		else if (rule >= 3 && ((x->state != CH_REJECTED && x->state != CH_MERGED) ||
+		                       (x->state == CH_MERGED) != (hd->n != 0 && hd->parent_loss - x->loss > 0)))
+			bad = "a delta's state does not match what it adds to the block";
 		memcpy(cm[i], x->commit, 32); skip[i] = x->shard;
 		merged += x->state == CH_MERGED;
 	}
 	if (!bad && (merged != (int)hd->nmerged || (merged == 0) != (hd->n == 0))) bad = "merged count does not match the delta";
+	if (!bad && rule >= 3 && hd->n && !(hd->parent_loss - hd->new_loss >= hd->difficulty)) bad = "its gain is short of the difficulty";
 	if (!bad && moe) {
 		memset(mark, 0, (size_t)nall);
 		for (uint32_t i = 0; i < hd->ncontrib; i++)
@@ -1511,7 +1671,7 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 	char path[PATHN], mp[PATHN];
 	int rc = -1, from_tip = mode == ADVANCE || (mode == JOIN && pj(path, dir, "tip") == 0 && access(path, F_OK) == 0);
 	tr_model *m = NULL, *t = NULL;
-	int64_t *at = NULL;
+	int64_t *at = NULL, *pe = NULL, *ne = NULL;   /* pe, ne: rule 3's parent and block NLL on each window */
 	if (ch_load_config(dir, &c)) return -1;
 	if (mode == VERIFY && ch_tip(dir, &tip_h, tip_hash)) return -1;
 	if (from_tip ? ch_tip(dir, &h, prev) : 0) return -1;
@@ -1530,7 +1690,8 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 	float *p = tr_params(m);
 	if (job_size(m, &c.p) < 0) goto out;
 	at = malloc((size_t)c.p.eval_windows * sizeof *at);
-	if (!at) goto out;
+	pe = malloc((size_t)c.p.eval_windows * sizeof *pe); ne = malloc((size_t)c.p.eval_windows * sizeof *ne);
+	if (!at || !pe || !ne) goto out;
 	for (;;) {
 		if (block_path(dir, h + 1, path)) goto out;
 		if (access(path, F_OK) != 0) break;
@@ -1542,17 +1703,19 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 		uint32_t *skip = malloc((size_t)hd->ncontrib * sizeof *skip + 1);
 		const char *bad = skip ? check_head(dir, &c, m, h, prev, hd, cs, bu, nb, skip) : "out of memory";
 		if (!bad && mode != JOIN && !dl) bad = "its delta was pruned from this copy: a replay needs every block whole";
+		int r3 = rule_of(&c, h) >= 3;   /* its gain sure across the windows, re-run in full */
 		if (!bad && full) {
 			if (pick_windows(hd->seed, &d, c.p.shards, c.p.stripe, skip, (int)hd->ncontrib, T, c.p.eval_windows, at)) bad = "no windows";
 			else {
-				double pl = eval_loss(m, &d, at, c.p.eval_windows, T);
+				double pl = eval_each(m, &d, at, c.p.eval_windows, T, r3 ? pe : NULL);
 				if (pl != hd->parent_loss) bad = "parent loss does not reproduce";
 			}
 		}
 		if (!bad && mode != JOIN) apply(m, moe, bu, (int)nb, p, NULL, dl);
 		if (!bad && full && hd->n) {
-			double nl = eval_loss(m, &d, at, c.p.eval_windows, T);
+			double nl = eval_each(m, &d, at, c.p.eval_windows, T, r3 ? ne : NULL);
 			if (nl != hd->new_loss) bad = "the block's loss does not reproduce";
+			else if (r3 && !sure_gain(pe, ne, c.p.eval_windows)) bad = "its gain is not sure across its windows";
 		}
 		if (!bad && full && (model_hash(m, mh), memcmp(mh, hd->model, 32))) bad = "its model is not the one its head names";
 		free(skip); free(b);
@@ -1583,7 +1746,7 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 	fprintf(stderr, "verify: the chain holds, %llu blocks, tip %.16s%s\n", (unsigned long long)h, hx, full ? ", every loss reproduced" : "");
 	rc = 0;
 out:
-	free(at); free(blob);
+	free(at); free(pe); free(ne); free(blob);
 	tr_free(m); tr_free(t); ids_close(&d);
 	return rc;
 }

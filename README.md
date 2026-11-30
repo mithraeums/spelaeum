@@ -65,11 +65,11 @@ Each round, trainers train on the slices of the data they are dealt, and the job
 - **a trainer is its key**: an Ed25519 key, made on first use; every delta is signed with it, and each block keeps the signatures, so nobody trains in someone else's name and a replay checks every credit. The name beside it is a label
 - **the hash deals the work**: which slice of the data a trainer trains on comes from the parent block's hash and the trainer's key, so nobody picks their own; a fast trainer takes up to four jobs a round, each dealt a slice of its own the same way
 - **commit, then reveal**: a trainer commits to its delta by hash; the round's seed is made from every commit and picks the text the deltas are checked on, from slices nobody trained that round
-- **proof of loss**: a delta counts when it cuts the loss on that text by the difficulty; checking is forward passes, a small part of the cost of training
+- **the round judged as one**: the block is the mean of the round's deltas, and it merges when it cuts the loss on that text by the difficulty and by more than chance across the text's windows (its mean gain at least twice its standard error); a delta goes in when the mean is worse without it, so one that trained nothing, or only noise, earns nothing. One short job is too small for the check to judge alone: on the first chain each of four 30-step jobs made the loss worse on 512 windows while their mean made it better. Checking is forward passes, a small part of the cost of training
 - **the same on every machine**: the loss is worked out in integers (int8 products, int32 sums, a fixed-point softmax), so a laptop, a phone's browser and a rented GPU box score a delta to the same bit, and a check is a match, not a tolerance; merging is plain float adds and divides, exact everywhere, so a replay is bit for bit on any of them
 - **packed deltas**: a delta and a block carry their floats as int8, a power-of-two scale for each 64 of them, about a quarter of the floats' size; unpacking is exact everywhere and the check runs on what unpacks, so it still matches to the bit. Blocks from before packing still read
 - **difficulty retargets**: a little up when most deltas pass, a lot down when most fail, so about nine in ten honest jobs pass; a round where nothing passes still seals a small block that records the tries and leaves the model as it was, and a round nobody trained in seals nothing
-- **merge**: every delta that passes merges into the round's block, unless the best one alone does better
+- **merge**: each unit of the model takes the mean of the deltas that carry it (every weight on a dense model)
 - **credit**: each block records who trained what; `spel credit` adds it up per key, the operations its passed jobs took and a grade from Corax to Pater, each ten times the last
 - **expert chains**: on a model with routed experts, each job is dealt a few experts of every layer and trains only those; deltas that touch different experts merge exactly, and a block carries only the experts that moved
 - **trunk rounds**: every Nth block of an expert chain trains the shared trunk (attention, routers) instead, with every expert frozen
@@ -134,7 +134,7 @@ spel train mycopy --name ana --url http://farm-box:7717 --loop   # each device, 
 
 The relay keeps its copy checked the way a trainer's is, answers `/tip`, `/heads`, the files and `/status.json` from it, and passes each delta on to the coordinator and its answer back.
 
-The seal's work grows with the trainers: every delta's loss is a pass over the check windows. With checks, the trainers do it:
+Every new chain, and the first chain from block 136, judges the round as one (rule 3, `spel init --rule 3`, the default): the seal measures the round's mean, then the mean without each delta, so it grows with the trainers by one pass over the check windows a delta. A chain that judges each delta alone (`--rule 0`) can hand those passes to the trainers:
 
 ```sh
 spel serve cave --round 600 --checks 2 --spot 8 --check-window 60

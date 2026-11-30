@@ -307,9 +307,10 @@ int main(void) {
 	{
 		unsigned char first[32], other[32] = { 1 };
 		for (int i = 0; i < 32; i++) { unsigned v; sscanf(&"a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9"[2 * i], "%2x", &v); first[i] = (unsigned char)v; }
-		ck(ch_rule(first, 1) == 1 && ch_rule(first, 63) == 1 && ch_rule(first, 64) == 2 && ch_rule(first, 1000) == 2,
+		ck(ch_rule(first, 1) == 1 && ch_rule(first, 63) == 1 && ch_rule(first, 64) == 2 && ch_rule(first, 135) == 2,
 		   "the first chain: rule 1 to block 63, rule 2 from block 64");
 		ck(ch_rule(other, 1) == 2, "any other chain: rule 2 from block 1");
+		ck(ch_rule(first, 135) == 2 && ch_rule(first, 136) == 3 && ch_rule(other, 136) == 2, "the first chain: rule 3 from block 136, any other on its own");
 	}
 	{
 		const char *g; double nx;
@@ -358,7 +359,7 @@ int main(void) {
 	size_t np = m0 ? tr_n_params(m0) : 0;
 	tr_free(m0); free(text);
 
-	ch_params p = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 0, 0 };
+	ch_params p = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 0, 0, 0 };
 	ck(ch_init(DIRP, model_path, opt_path, text_path, &p) == 0, "init makes a chain");
 	{
 		size_t cl; unsigned char *cf = slurp("chain.cfg", &cl);
@@ -554,6 +555,63 @@ int main(void) {
 		snprintf(DIRP, sizeof DIRP, "%s", keep);
 		snprintf(cmd, sizeof cmd, "rm -rf '%s-jobs'", keep);
 		if (system(cmd) != 0) fails++;
+	}
+
+	/* rule 3: the round judged as one. Its block is the mean of the deltas the mean is worse
+	   without, merged when the gain clears the difficulty and is sure across the windows; on a copy */
+	{
+		char keep[256], cmd[700], h1[65], h2[65], h3[65];
+		snprintf(keep, sizeof keep, "%s", DIRP);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-r3' && cp -R '%s' '%s-r3'", keep, keep, keep);
+		ck(system(cmd) == 0, "rule 3: a copy of the chain");
+		snprintf(DIRP, sizeof DIRP, "%s-r3", keep);
+		uint64_t rh; unsigned char rt[32];
+		ck(ch_tip(DIRP, &rh, rt) == 0, "rule 3: the copy's tip");
+		ch_rule3_switch(tcfg.genesis, rh + 1);
+		ck(ch_rule(tcfg.genesis, rh) < 3 && ch_rule(tcfg.genesis, rh + 1) == 3, "rule 3: from the next block, the ones before as they were");
+		ck(ch_train(DIRP, "r1", KEY("r1"), h1) == 0 && ch_train(DIRP, "r2", KEY("r2"), h2) == 0 && ch_train(DIRP, "r3", KEY("r3"), h3) == 0,
+		   "rule 3: three trainers train");
+		forge(rt, "lazy", ch_shard(rt, PK("lazy"), p.shards), np, 0.0f, 0);   /* trained nothing */
+		forge(rt, "junk", ch_shard(rt, PK("junk"), p.shards), np, 0.05f, 0);  /* noise */
+		ck(ch_seal(DIRP) == 0, "rule 3: the round seals");
+		ch_bhead hb; ch_contrib xs[8];
+		int lazy = -1, junk = -1, real = 0, adds = 1;
+		ck(read_head(rh + 1, &hb, xs, 8) == 0 && hb.ncontrib == 5, "rule 3: all five deltas in the block");
+		for (uint32_t i = 0; i < hb.ncontrib; i++) {
+			if (!memcmp(xs[i].key, PK("lazy"), 32)) lazy = (int)xs[i].state;
+			else if (!memcmp(xs[i].key, PK("junk"), 32)) junk = (int)xs[i].state;
+			else real += xs[i].state == CH_MERGED;
+			if (xs[i].state == CH_MERGED) adds &= hb.parent_loss - xs[i].loss > 0;
+		}
+		ck(hb.n && real >= 2 && (int)hb.nmerged == real, "rule 3: the block is the mean of the jobs that trained");
+		ck(lazy == CH_REJECTED && junk == CH_REJECTED, "rule 3: a delta that trained nothing, and one of noise, add nothing and are refused");
+		ck(hb.parent_loss - hb.new_loss >= hb.difficulty && adds, "rule 3: the block's gain clears the difficulty, and each merged delta adds to it");
+		{
+			ch_credit *cr = NULL;
+			long nr = ch_credits(DIRP, &cr, NULL);
+			int nothing = 0;
+			for (long i = 0; i < nr; i++) if (!memcmp(cr[i].key, PK("lazy"), 32)) nothing = cr[i].passed == 0 && cr[i].refused == 1;
+			free(cr);
+			ck(nothing, "rule 3: and the one that trained nothing earns nothing");
+		}
+		ck(ch_verify(DIRP, 1) == 0, "rule 3: the block replays, its gain sure across its windows again");
+		unsigned char rt2[32];
+		ck(ch_tip(DIRP, &rh, rt2) == 0, "rule 3: the new tip");
+		forge(rt2, "lazy", ch_shard(rt2, PK("lazy"), p.shards), np, 0.0f, 0);
+		ck(ch_seal(DIRP) == 0 && read_head(rh + 1, &hb, xs, 8) == 0 && hb.n == 0 && hb.nmerged == 0 && xs[0].state == CH_REJECTED,
+		   "rule 3: a round with nothing that adds holds, the model unchanged");
+		ck(ch_verify(DIRP, 1) == 0, "rule 3: and replays");
+		ch_rule3_switch(tcfg.genesis, 0);
+		snprintf(DIRP, sizeof DIRP, "%s", keep);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-r3'", keep);
+		if (system(cmd) != 0) fails++;
+	}
+	{	/* rule 3 from block 1 is a chain's own, in its genesis: 3 or none */
+		ch_params bad = p;
+		bad.rule = 2;
+		char nd[300];
+		snprintf(nd, sizeof nd, "%s-rule2", DIRP);
+		ck(ch_init(nd, model_path, opt_path, text_path, &bad) != 0, "rule: a config names rule 3 or none");
 	}
 
 	/* tampering anywhere breaks the replay */
@@ -843,7 +901,7 @@ int main(void) {
 	}
 	ck(cold && warm && !memcmp(tr_params(cold), tr_params(warm), mnp * 4) && !tr_save(cold, moe_path, blob, blen, eos) &&
 	   !tr_save_opt(warm, moe_opt, 1), "a tiny model with experts, and an optimizer warm on its trunk alone");
-	ch_params pm = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 1, 0 }, pb = pm;
+	ch_params pm = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 1, 0, 0 }, pb = pm;
 	ck(ch_init(DIRP, model_path, NULL, text_path, &pm) != 0, "init refuses experts on a dense model");
 	pb.experts = 5;
 	ck(ch_init(DIRP, moe_path, NULL, text_path, &pb) != 0, "init refuses more experts per job than a layer has");
@@ -940,6 +998,26 @@ int main(void) {
 	}
 	free(da); free(dp); tr_free(pmod); tr_free(tm);
 	ck(ch_verify(DIRP, 1) == 0, "the expert chain replays with every loss reproduced");
+	{	/* rule 3 on an expert chain, on a copy: each unit's mean over the deltas that carry it */
+		char keep[256], cmd[700], e1[65], e2[65], e3[65];
+		ch_config ec;
+		snprintf(keep, sizeof keep, "%s", DIRP);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-r3' && cp -R '%s' '%s-r3'", keep, keep, keep);
+		ck(system(cmd) == 0 && ch_load_config(keep, &ec) == 0, "rule 3, experts: a copy of the expert chain");
+		snprintf(DIRP, sizeof DIRP, "%s-r3", keep);
+		uint64_t eh; unsigned char et[32];
+		ck(ch_tip(DIRP, &eh, et) == 0, "rule 3, experts: its tip");
+		ch_rule3_switch(ec.genesis, eh + 1);
+		ck(ch_train(DIRP, "e1", KEY("e1"), e1) == 0 && ch_train(DIRP, "e2", KEY("e2"), e2) == 0 && ch_train(DIRP, "e3", KEY("e3"), e3) == 0,
+		   "rule 3, experts: three trainers train their experts");
+		ch_bhead hb; ch_contrib xs[8];
+		ck(ch_seal(DIRP) == 0 && read_head(eh + 1, &hb, xs, 8) == 0 && hb.ncontrib == 3, "rule 3, experts: the round seals");
+		ck(ch_verify(DIRP, 1) == 0, "rule 3, experts: and replays, every loss reproduced");
+		ch_rule3_switch(ec.genesis, 0);
+		snprintf(DIRP, sizeof DIRP, "%s", keep);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s-r3'", keep);
+		if (system(cmd) != 0) fails++;
+	}
 	{	/* an expert job's tokens pass through the trunk and top_k experts of each layer, not all of them */
 		ch_credit *cr = NULL;
 		double jo = 0;

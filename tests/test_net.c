@@ -120,8 +120,13 @@ int main(void) {
 	if (m0) *tr_step(m0) = 7;
 	ck(m0 && !tr_save(m0, model_path, blob, blen, eos) && !tr_save_opt(m0, opt_path, 1), "a tiny model and its optimizer");
 	tr_free(m0); free(text); free(blob);
-	ch_params p = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 0, 0 };
+	ch_params p = { 8, 30, 4, 3e-3f, 8, 1e-4, 64, 0, 0, 0 };
 	ck(ch_init(S, model_path, opt_path, text_path, &p) == 0, "the coordinator's chain");
+	char S6[300];   /* made before any coordinator's clock starts: a chain takes a moment to make */
+	snprintf(S6, sizeof S6, "build/test_net-%ld-c6", pid);
+	ch_params p3 = p;
+	p3.rule = 3;
+	ck(ch_init(S6, model_path, opt_path, text_path, &p3) == 0, "rule 3: a sixth chain, on rule 3 from block 1");
 
 	/* its mirror is down (nothing listens on port 1), and each block runs a program */
 	char hook[300];
@@ -173,6 +178,14 @@ int main(void) {
 	if (s5 == 0) { close(rq5[0]); _exit(net_serve_checked(S5, NULL, port + 5, 3600, NULL, NULL, &cx5, rq5[1]) ? 1 : 0); }
 	close(rq5[1]);
 	ck(s5 > 0 && read(rq5[0], &rb, 1) == 1, "per-address: its coordinator listens");
+	/* a sixth, on a rule 3 chain, told to close rounds for checks: rule 3 needs no delta's own loss */
+	int rq6[2];
+	if (pipe(rq6) != 0) return 1;
+	fflush(stdout);
+	pid_t s6 = fork();
+	if (s6 == 0) { close(rq6[0]); _exit(net_serve_checked(S6, NULL, port + 6, 4, NULL, NULL, &cx, rq6[1]) ? 1 : 0); }
+	close(rq6[1]);
+	ck(s6 > 0 && read(rq6[0], &rb, 1) == 1, "rule 3: its coordinator listens, told to close rounds for checks");
 
 	net_tip t;
 	ck(net_sync(url, NULL, M, &t, 1) == 0 && t.height == 0 && t.round == 8 && t.seal > t.now - 1, "a trainer fetches the chain into an empty place and replays it");
@@ -338,6 +351,19 @@ int main(void) {
 		free(ab);
 		kill(s5, SIGTERM);
 		waitpid(s5, NULL, 0);
+	}
+	{	/* rule 3: the round is never closed for checks, and seals on the clock */
+		char M6[300], u6[64], d6[65];
+		snprintf(M6, sizeof M6, "build/test_net-%ld-t6", pid);
+		snprintf(u6, sizeof u6, "http://127.0.0.1:%d", port + 6);
+		net_tip t6;
+		ck(net_sync(u6, NULL, M6, &t6, 1) == 0 && ch_rule_next(M6) == 3, "rule 3: a copy of its chain, the next block on rule 3");
+		ck(ch_train(M6, "ra", KEY("ra"), d6) == 0 && net_submit(u6, M6, d6) == 0, "rule 3: a delta sent");
+		int up = 0, checking = 0;
+		for (int i = 0; i < 80 && !up; i++) { net_tip n; usleep(250000); if (net_tip_get(u6, M6, &n) == 0) { checking |= n.checking; up = n.height == 1; } }
+		ck(up && !checking, "rule 3: block 1 on the clock, the round never closed for checks");
+		kill(s6, SIGTERM);
+		waitpid(s6, NULL, 0);
 	}
 	{	/* a client sending its headers a byte at a time is dropped after NET_HEAD_S seconds */
 		signal(SIGPIPE, SIG_IGN);

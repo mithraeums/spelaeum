@@ -81,6 +81,8 @@ typedef struct {
 	                            every job trains every weight */
 	int trunk;               /* on an expert chain: every block whose height this divides is a trunk
 	                            round, every job training the trunk and no expert; 0 = never */
+	int rule;                /* 3: rule 3 from block 1 (ch_rule), in the genesis hash; 0 = none
+	                            written, rule 2 (or the switches ch_rule lists) */
 } ch_params;
 
 typedef struct {
@@ -160,10 +162,17 @@ void ch_seed(const unsigned char parent[32], const unsigned char (*commits)[32],
 /* Difficulty for the block after one that had ncontrib deltas, npassed of them good: rule 1 up a
  * quarter past half passing and down a fifth under, rule 2 up 5% and down 30% (ch_rule). */
 double ch_retarget(double d, int ncontrib, int npassed, int rule);
-/* the difficulty rule block `height` of the chain with this genesis is held to (1 or 2), and,
- * for tests, a chain's switch from rule 1 to rule 2 at block `at` */
+/* the rule block `height` of the chain with this genesis is held to (1, 2 or 3; a chain whose
+ * config says rule 3 is on it from block 1 whatever this says), and, for tests, a chain's switch
+ * from rule 1 to rule 2 at block `at`. Rules 1 and 2 judge each delta alone; rule 3 the round:
+ * the block is the mean of the deltas each of which the mean is worse without, merged when its
+ * gain clears the difficulty and is sure across its windows (t >= 2, from each window's NLL) */
 int ch_rule(const unsigned char genesis[32], uint64_t height);
 void ch_rule_switch(const unsigned char genesis[32], uint64_t at);
+/* for tests: that chain on rule 3 from block `at` (0: never) */
+void ch_rule3_switch(const unsigned char genesis[32], uint64_t at);
+/* the rule the next block of the chain in dir is held to, or -1 */
+int ch_rule_next(const char *dir);
 
 /* The lr a job for block `height` trains at: the chain's, but the first chain had outgrown its
  * 1e-3 (on block 59 a warm trainer's job cut the loss 0.010 at 1e-3 and 0.040 at 3e-4, a second
