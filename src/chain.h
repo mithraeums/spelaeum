@@ -167,7 +167,9 @@ void ch_rule_switch(const unsigned char genesis[32], uint64_t at);
 
 /* The lr a job for block `height` trains at: the chain's, but the first chain had outgrown its
  * 1e-3 (on block 59 a warm trainer's job cut the loss 0.010 at 1e-3 and 0.040 at 3e-4, a second
- * job 0.037 against a loss 0.036 worse), so from block 71 it trains at three tenths of it.
+ * job 0.037 against a loss 0.036 worse), so from block 71 it trains at three tenths of it, and
+ * from block 125 at a tenth: blocks 117 to 120 refused all 16 of one trainer's jobs at 3e-4 (each
+ * a loss 0.003 to 0.022 worse), the same job passed at 1e-4, and four at 1e-4 merged in block 121.
  * Nothing checks the lr, the seal judges the loss, so this moves no rule */
 float ch_lr(const ch_config *c, uint64_t height);
 

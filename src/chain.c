@@ -445,7 +445,7 @@ int ch_rule(const unsigned char genesis[32], uint64_t height) {
 float ch_lr(const ch_config *c, uint64_t height) {
 	unsigned char first[32];
 	if (!unhex("a5666eb869b96204ad04eaa5653e08477dd692030e0f616330efe843ec09c3e9", first) &&
-	    !memcmp(c->genesis, first, 32) && height >= 71) return c->p.lr * 0.3f;
+	    !memcmp(c->genesis, first, 32) && height >= 71) return c->p.lr * (height >= 125 ? 0.1f : 0.3f);
 	return c->p.lr;
 }
 

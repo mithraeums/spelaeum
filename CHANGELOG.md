@@ -5,6 +5,7 @@ All notable changes to Spelaeum (`spel`).
 ## [Unreleased]
 
 ### changed
+- the first chain trains at lr 1e-4 from block 125 (was 3e-4): blocks 117 to 120 refused all 16 of one trainer's jobs, each a loss 0.003 to 0.022 worse; the same job passed at 1e-4, and four at 1e-4 merged in block 121. Nothing checks the lr, so this moves no rule
 - deltas and blocks are packed: int8 floats, a power-of-two scale for each 64 a unit, about a quarter of the size (59 MB to 15 MB a delta on the first chain); unpacking is exact on every machine and checks run on what unpacks, so a block is still its trainers' deltas to the bit, and its loss in packing moved a job's loss by 0.0001; blocks and deltas of plain floats still read
 - the first chain trains at lr 3e-4 from block 71 (was 1e-3): by block 59 a warm trainer's job cut the loss 0.010 at 1e-3 and 0.040 at 3e-4. Nothing checks the lr, so this is the trainer's default and moves no rule
 - difficulty rule 2: up 5% when most of a round's jobs pass, down 30% when most fail, so it settles near nine in ten passing; the first chain switches at block 64, a new chain uses it from block 1

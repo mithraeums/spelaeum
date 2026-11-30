@@ -467,6 +467,8 @@ int main(void) {
 		fc.p.lr = 1e-3f;
 		ck(ch_lr(&fc, 70) == 1e-3f && ch_lr(&fc, 71) == 1e-3f * 0.3f && ch_lr(&tcfg, 71) == tcfg.p.lr,
 		   "lr: the first chain's is 3e-4 from block 71, and any other chain's is its own");
+		ck(ch_lr(&fc, 124) == 1e-3f * 0.3f && ch_lr(&fc, 125) == 1e-3f * 0.1f && ch_lr(&tcfg, 125) == tcfg.p.lr,
+		   "lr: the first chain's is 1e-4 from block 125, and any other chain's still its own");
 	}
 
 	/* a job trained a sequence a pass (SPEL_MICRO, a phone's tab): the same job on a copy,
