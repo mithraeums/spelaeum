@@ -11,6 +11,7 @@ All notable changes to Spelaeum (`spel`).
 - the page names a block nothing passed in ("held") and folds a run of them; the strip's perplexity is the last 8 blocks' mean
 
 ### added
+- the board counts every block since the first: the coordinator's status.json carries a tally of every key's passed, merged and refused jobs over the whole chain (read from the heads, the same count as spel credit), and the page's board shows it; it counted only the 64 blocks it lists, so the work of the first weeks had dropped off
 - several jobs a round: a key may send up to four jobs on one block, job j on a shard from the parent, its key and j (job 0's is the shard a key always had, so every block before holds); a job whose shard repeats an earlier job's is skipped, a second delta on one shard is set aside, and each passed job counts toward its key's credit. The page and `spel train --url` train job after job while one more fits before the round closes (the last one's time and a quarter, and half a minute to send); `--jobs N` caps it, `--job N` trains one by hand. The iPad that trained 13 hours overnight trained about 2.5 minutes of every 18
 - the grade shows from the moment the page opens: the tab keeps its key's last credit and the worker counts it again after each round (it read none yet until the first round after a reload)
 - the chain panel shows what the model writes: the newest block's text beside the starting model's, from the progress page's samples.md

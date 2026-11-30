@@ -300,7 +300,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
         <thead><tr><th>trainer</th><th class="n">passed</th><th class="n">merged</th><th class="n">refused</th></tr></thead>
         <tbody id="board"></tbody>
       </table></div>
-      <p class="note">The last 64 blocks, read from their heads. <code>spel credit</code> on any copy of the chain adds up all of it, and your grade above comes from this tab's own copy.</p>
+      <p class="note">Every block since the first, read from their heads, the same count <code>spel credit</code> makes on any copy of the chain. Your grade above comes from this tab's own copy.</p>
     </div>
   </div>
   <p class="note">Spelaeum is part of <a href="https://mithraeum.studio">Mithraeum</a> · GPL-3.0 · <a href="https://github.com/mithraeums/hako">hako engine</a></p>
@@ -481,8 +481,10 @@ function chain(st){
     row(merged?' trunk':'',[['h','#'+b.height],['k',b.kind],['m',all?merged+' of '+all+' merged':'no deltas'],['p',ppl(b.loss)]])});
   flush();
   row('',[['h','#0'],['k','genesis'],['m','the starting model'],['p','·']]);
+  /* the board: the box's count over the whole chain; a box without one, the listed blocks */
   var by={},order=[];
-  (st.blocks||[]).forEach(function(b){(b.trainers||[]).forEach(function(x){var e=by[x.key];if(!e){e=by[x.key]={name:x.name,p:0,m:0,r:0};order.push(x.key)}
+  if(st.board)st.board.forEach(function(x){by[x.key]={name:x.name,p:x.passed,m:x.merged,r:x.refused};order.push(x.key)});
+  else(st.blocks||[]).forEach(function(b){(b.trainers||[]).forEach(function(x){var e=by[x.key];if(!e){e=by[x.key]={name:x.name,p:0,m:0,r:0};order.push(x.key)}
     if(x.state==='refused')e.r++;else{e.p++;if(x.state==='merged')e.m++}})});
   order.sort(function(a,b){return by[b].p-by[a].p||by[b].m-by[a].m});
   var tb=$('board');tb.textContent='';

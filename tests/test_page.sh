@@ -60,6 +60,8 @@ if man:
 # the grade from the start, not only after the tab's next round: the credit is kept with its key and read on load
 ck('the page keeps its last credit and reads it back on load',
    re.search(r"store\('spel-credit',\[seed\(\)", page) is not None and re.search(r"store\('spel-credit'\)\|\|''\)\.split", page) is not None)
+# the board counts the whole chain: the box's own tally over every block, not only the 64 it lists
+ck('the board reads the box\'s count over the whole chain', re.search(r"if\(st\.board\)st\.board\.forEach", page) is not None)
 print(f'test_page: {"all ok" if not fails else f"{fails} failed"}')
 sys.exit(1 if fails else 0)
 EOF

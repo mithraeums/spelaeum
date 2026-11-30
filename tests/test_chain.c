@@ -708,6 +708,23 @@ int main(void) {
 			ck(mallory && mallory->passed == 0 && mallory->refused == 1 && mallory->ops == 0, "credit: a refused delta is recorded and worth nothing");
 			ck(erin && erin->passed == 1 && erin->ops == job, "credit: a joined copy's trainer is credited one job");
 			ck(sorted && priced, "credit: most first, each key's operations its passed jobs' worth");
+			{	/* the status page lists the last blocks, and its board counts every block's jobs, the same as credit */
+				char *js = NULL; size_t jl = 0;
+				FILE *m = open_memstream(&js, &jl);
+				int ok = m && ch_status_json(DIRP, m, 1) == 0;
+				if (m) fclose(m);
+				int listed = 0, all = ok && no > 0;
+				for (const char *q = js; ok && (q = strstr(q, "\"parent_loss\":")); q++) listed++;
+				for (long i = 0; all && i < no; i++) {
+					char kx[65], want[300];
+					sha256_hex(co[i].key, kx);
+					snprintf(want, sizeof want, "{\"name\":\"%s\",\"key\":\"%s\",\"passed\":%llu,\"merged\":%llu,\"refused\":%llu}", co[i].trainer, kx,
+					         (unsigned long long)co[i].passed, (unsigned long long)co[i].merged, (unsigned long long)co[i].refused);
+					all = strstr(js, want) != NULL;
+				}
+				ck(ok && listed == 1 && all, "status: one block listed, and a board of every key's jobs on the whole chain");
+				free(js);
+			}
 			free(co); free(cc);
 		}
 		/* checks: trainers check each other's deltas, the seal takes what `need` of them agree on */

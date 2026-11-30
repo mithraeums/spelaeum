@@ -1705,6 +1705,9 @@ out:
 	return rc;
 }
 
+static int tally_block(ch_credit **tab, size_t *cap, size_t *n, const ch_bhead *hd, const ch_contrib *cs);
+static size_t pack_credits(ch_credit *tab, size_t cap);
+static ch_credit *credit_of(ch_credit **tab, size_t *cap, size_t *n, const unsigned char key[32]);
 int ch_status_json(const char *dir, FILE *out, int last) {
 	ch_config c;
 	uint64_t height; unsigned char tip[32];
@@ -1723,9 +1726,21 @@ int ch_status_json(const char *dir, FILE *out, int last) {
 	        (unsigned long long)height, hx, gx, pending, c.p.experts ? trunk_round(&c.p, height + 1) ? "trunk" : "expert" : "dense", nd,
 	        c.p.shards, c.p.steps, c.p.batch, c.p.experts, c.p.trunk);
 	uint64_t lo = last > 0 && height > (uint64_t)last ? height - (uint64_t)last : 0;
+	ch_credit *tab = NULL;   /* the board: every block's jobs, not only the ones listed */
+	size_t cap = 0, nk = 0;
+	for (uint64_t b = 1; b <= lo; b++) {
+		unsigned char *buf; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
+		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) { free(tab); return -1; }
+		int bad = tally_block(&tab, &cap, &nk, hd, cs);
+		free(buf);
+		if (bad) { free(tab); return -1; }
+	}
+	ch_credit *top = NULL;   /* the listed blocks go newest first, so their jobs go on a tally of their own and join after */
+	size_t tcap = 0, tn = 0;
 	for (uint64_t b = height; b > lo; b--) {   /* newest first */
 		unsigned char *buf; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
-		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) return -1;
+		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) { free(tab); free(top); return -1; }
+		if (tally_block(&top, &tcap, &tn, hd, cs)) { free(buf); free(tab); free(top); return -1; }
 		sha256_hex(hash, hx);
 		struct stat bst;   /* the floats' bytes: packed ones are what the file holds past its head part */
 		size_t hl = head_len(hd, c.p.experts > 0, nb);
@@ -1743,6 +1758,24 @@ int ch_status_json(const char *dir, FILE *out, int last) {
 		fprintf(out, "]}");
 		free(buf);
 	}
+	for (size_t i = 0; i < tcap; i++) {   /* the newer tally onto the older, its labels winning */
+		const ch_credit *t = &top[i];
+		if (t->passed + t->refused == 0) continue;
+		ch_credit *e = credit_of(&tab, &cap, &nk, t->key);
+		if (!e) { free(tab); free(top); return -1; }
+		if (t->trainer[0]) memcpy(e->trainer, t->trainer, CH_NAME);
+		e->passed += t->passed; e->merged += t->merged; e->refused += t->refused;
+	}
+	free(top);
+	size_t w = pack_credits(tab, cap);
+	fprintf(out, "],\"board\":[");
+	for (size_t i = 0; i < w; i++) {
+		char kx[65];
+		sha256_hex(tab[i].key, kx);
+		fprintf(out, "%s{\"name\":\"%s\",\"key\":\"%s\",\"passed\":%llu,\"merged\":%llu,\"refused\":%llu}", i ? "," : "",
+		        tab[i].trainer, kx, (unsigned long long)tab[i].passed, (unsigned long long)tab[i].merged, (unsigned long long)tab[i].refused);
+	}
+	free(tab);
 	fprintf(out, "]}\n");
 	return ferror(out) ? -1 : 0;
 }
@@ -1856,6 +1889,26 @@ static int cmp_credit(const void *a, const void *b) {
 	if (x->passed != y->passed) return x->passed < y->passed ? 1 : -1;   /* ops is passed x one job's */
 	return memcmp(x->key, y->key, 32);
 }
+/* one block's jobs onto the tally; read in height order, so a key's last label wins */
+static int tally_block(ch_credit **tab, size_t *cap, size_t *n, const ch_bhead *hd, const ch_contrib *cs) {
+	for (uint32_t i = 0; i < hd->ncontrib; i++) {
+		const ch_contrib *x = &cs[i];
+		if (x->state != CH_REJECTED && x->state != CH_PASSED && x->state != CH_MERGED) continue;
+		ch_credit *e = credit_of(tab, cap, n, x->key);
+		if (!e) return -1;
+		if (memchr(x->trainer, 0, CH_NAME) && name_ok(x->trainer)) memcpy(e->trainer, x->trainer, CH_NAME);
+		if (x->state == CH_REJECTED) e->refused++;
+		else { e->passed++; e->merged += x->state == CH_MERGED; }
+	}
+	return 0;
+}
+/* the used entries packed to the front, the most passed first; how many */
+static size_t pack_credits(ch_credit *tab, size_t cap) {
+	size_t w = 0;
+	for (size_t i = 0; i < cap; i++) if (tab[i].passed + tab[i].refused > 0) tab[w++] = tab[i];
+	if (w) qsort(tab, w, sizeof *tab, cmp_credit);
+	return w;
+}
 
 long ch_credits(const char *dir, ch_credit **out, double *job) {
 	ch_config c;
@@ -1872,21 +1925,11 @@ long ch_credits(const char *dir, ch_credit **out, double *job) {
 	for (uint64_t b = 1; b <= height; b++) {
 		unsigned char *buf; ch_bhead *hd; ch_contrib *cs; const uint32_t *bu; uint32_t nb; unsigned char hash[32];
 		if (block_path(dir, b, path) || read_block(path, c.p.experts > 0, &buf, &hd, &cs, &bu, &nb, NULL, hash)) { free(tab); return -1; }
-		for (uint32_t i = 0; i < hd->ncontrib; i++) {
-			const ch_contrib *x = &cs[i];
-			int named = memchr(x->trainer, 0, CH_NAME) && name_ok(x->trainer);
-			if (x->state != CH_REJECTED && x->state != CH_PASSED && x->state != CH_MERGED) continue;
-			ch_credit *e = credit_of(&tab, &cap, &n, x->key);
-			if (!e) { free(buf); free(tab); return -1; }
-			if (named) memcpy(e->trainer, x->trainer, CH_NAME);   /* blocks in order: the last label wins */
-			if (x->state == CH_REJECTED) e->refused++;
-			else { e->passed++; e->merged += x->state == CH_MERGED; }
-		}
+		if (tally_block(&tab, &cap, &n, hd, cs)) { free(buf); free(tab); return -1; }
 		free(buf);
 	}
-	size_t w = 0;   /* packed to the front, then sorted */
-	for (size_t i = 0; i < cap; i++) if (tab[i].passed + tab[i].refused > 0) { tab[w] = tab[i]; tab[w].ops = (double)tab[w].passed * jo; w++; }
-	if (w) qsort(tab, w, sizeof *tab, cmp_credit);
+	size_t w = pack_credits(tab, cap);
+	for (size_t i = 0; i < w; i++) tab[i].ops = (double)tab[i].passed * jo;
 	*out = tab;
 	if (job) *job = jo;
 	return (long)w;

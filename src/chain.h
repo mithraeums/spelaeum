@@ -209,7 +209,8 @@ int ch_start(const char *dir);
  * -1 and why. The file is left where it was when refused. */
 int ch_submit(const char *dir, const char *file, char hex[65], const char **why);
 /* The chain as JSON: height, tip, the next round, the last blocks (all when last
- * <= 0) newest first with each one's trainers. */
+ * <= 0) newest first with each one's trainers, and the board: every key's jobs over the
+ * whole chain (passed, merged, refused), the most passed first. */
 #include <stdio.h>
 int ch_status_json(const char *dir, FILE *out, int last);
 /* The chain's progress from block 0 to the tip, read from the blocks' heads: a CSV, oldest first
