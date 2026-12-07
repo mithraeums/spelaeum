@@ -2,7 +2,7 @@
 
 All notable changes to Spelaeum (`spel`).
 
-## [Unreleased]
+## [v0.0.2] - 2026-12-06
 
 ### changed
 - rule 3, the round judged as one (the first chain from block 136, every new chain from block 1 via `spel init --rule 3`, the default): the block is the mean of the round's deltas, a delta goes in when the mean without it is worse, and the block merges when its gain clears the difficulty and is at least twice its standard error across the check windows, from each window's integer loss. Under rule 2 one short job was too small to judge alone: by block 104 the first chain's loss had stopped falling though more jobs merged than ever, each of four 30-step jobs on block 132 made the loss worse on 512 windows while the 32-window check passed one, and their mean made it better by 0.0046 (t 2.9). A delta that trained nothing, or only noise, adds nothing and earns nothing (with the difficulty fallen to 0 such a delta passed). The seal measures the mean and the mean without each delta, one pass over the windows a delta as before, and keeps its memory where it was (the mean in place of the sum, each delta read and dropped in turn: 280 MB on the first chain); a rule 3 round is never closed for trainers' checks, and verify --full re-runs the gain test
