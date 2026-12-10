@@ -1,0 +1,4 @@
+# the hako engine release deploys build spel and the page on, and the sum of its engine files
+# (tools/engine.sh). make still builds against a checkout next door, for work on both at once;
+# move it with: make pin TAG=vX.Y.Z (the checkout must have the tag)
+v0.0.13 14b472cf6c3d5150a77790808d52bd7cc2e8983925a0cf548cdbcf1697061e3b

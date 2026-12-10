@@ -41,8 +41,11 @@ asked.discard('index.html')
 sent = set(re.findall(r'"\$here/web/([^"]+)"', deploy)) - {'index.html'}
 inst = set(re.findall(r'web/(\S+)', re.search(r'sudo install -m 644 (web/.*) /var/www/spelaeum/', deploy).group(1))) - {'index.html'}
 let = {p.lstrip('/') for p in re.search(r'@page path (.*)', caddy).group(1).split()} - {'', 'index.html'}
+# spel.wasm is built (make wasm, which deploy.sh runs), and a build against another engine
+# throws it away: the Makefile building it counts as having it
+built = set(re.findall(r'^web/([\w.-]+):', open('Makefile').read(), re.M))
 for f in sorted(asked):
-	ck(f'{f}: in web/, sent, installed, let through', os.path.isfile(f'{web}/{f}') and f in sent and f in inst and f in let)
+	ck(f'{f}: in web/, sent, installed, let through', (os.path.isfile(f'{web}/{f}') or f in built) and f in sent and f in inst and f in let)
 ck('deploy.sh sends what it installs, and Caddy lets through the same', sent == inst == let)
 
 ck('the page links its manifest', 'rel="manifest" href="manifest.json"' in page)

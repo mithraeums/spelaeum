@@ -1,8 +1,8 @@
 #!/bin/sh
 # deploy.sh: put the spelaeum coordinator on its box, the one the hako relay runs on.
 # You run this from your desk with your key; spel is built on the box from the sources
-# sent over ssh (this clone and the hako engine beside it), so nothing binary is copied
-# but the page's spel.wasm.
+# sent over ssh (this clone and the hako release engine.pin names, checked by sum), so
+# nothing binary is copied but the page's spel.wasm.
 #   ./deploy.sh              build spel, install the service, the Caddy site and the page; (re)start; check
 #   ./deploy.sh mirror       once, from this machine: the chain's first files to the Hugging Face
 #                            dataset (made private if it is new; make it public to go live)
@@ -11,7 +11,8 @@
 #                            else), asked for here and sent over ssh stdin only
 #   ./deploy.sh status       the service and its last log lines
 #   ./deploy.sh box          what the box has: cores, memory, disk
-# KEY=path, HOST=user@host, CAVE=dir and REPO=org/name override the defaults.
+# KEY=path, HOST=user@host, CAVE=dir and REPO=org/name override the defaults. HAKO=path
+# deploys another engine than the pinned release, and says so.
 set -eu
 KEY=${KEY:-$HOME/.ssh/mithraeum-relay.pem}
 HOST=${HOST:-admin@relay.mithraeum.studio}
@@ -19,7 +20,7 @@ CAVE=${CAVE:-$HOME/.hako/dl/spelaeum/cave}
 REPO=${REPO:-mithraeum/spelaeum}
 SITE=spelaeum.mithraeum.studio
 here=$(cd "$(dirname "$0")/.." && pwd)
-hako=${HAKO:-$here/../hako}
+hako=${HAKO:-}
 on_box() { ssh -i "$KEY" -o IdentitiesOnly=yes "$HOST" "$@"; }
 need_key() { [ -r "$KEY" ] || { echo "no key at $KEY (KEY=path ./deploy.sh)"; exit 1; }; }
 
@@ -60,8 +61,23 @@ deploy) need_key ;;
 *) echo "usage: $0 [deploy | mirror | chain | hf | status | box]"; exit 2 ;;
 esac
 
+# the engine is the release engine.pin names, never the checkout next door as it is (12-09:
+# an unpushed engine edit could ship that way). spel.wasm is built against it here too.
+if [ -n "$hako" ]; then
+	echo "deploy: the engine at $hako, NOT engine.pin's release"
+	(cd "$hako" && pwd) >/dev/null || { echo "no hako engine at $hako"; exit 1; }
+	hako=$(cd "$hako" && pwd)
+	hrel=build/hako-unpinned      # make takes no spaces in HAKO, and iCloud paths have them
+	mkdir -p "$here/build" && ln -sfn "$hako" "$here/$hrel"
+else
+	tag=$(grep '^v' "$here/engine.pin" | head -1 | cut -d' ' -f1)
+	hrel=build/hako-$tag
+	sh "$here/tools/engine.sh" fetch "$here/$hrel" >/dev/null || exit 1
+	hako=$here/$hrel
+	echo "deploy: hako $tag, as engine.pin names it"
+fi
 [ -f "$hako/src/train.c" ] || { echo "no hako engine at $hako (HAKO=path ./deploy.sh)"; exit 1; }
-(cd "$here" && make wasm >/dev/null)
+(cd "$here" && make wasm HAKO="$hrel" >/dev/null)
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/web" "$stage/hako"

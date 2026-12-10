@@ -1,6 +1,7 @@
 # Spelaeum — many machines training one model, a block at a time. GPLv3. C11, libc + pthread.
 # spel is built on the hako engine's trainer: HAKO is a checkout of
-# github.com/mithraeums/hako, next to this one by default.
+# github.com/mithraeums/hako, next to this one by default. Deploys take the
+# release engine.pin names instead (make pinned, tools/engine.sh).
 CC    ?= cc
 HAKO  ?= ../hako
 ARCH  ?= -march=native
@@ -19,12 +20,20 @@ endif
 SRC   := $(OURS) $(ENGINE)
 HDR   := $(wildcard src/*.h $(HAKO)/src/*.h $(HAKO)/include/*.h)
 
+B := build
+# the engine the last build used: a build against another HAKO starts over. The outputs go
+# before make reads any date, since dates cannot say it: a release taken by git archive dates
+# its files at the commit, and make 3.81 counts a stamp from the same second as not newer
+STAMP := $(B)/hako-path
+ifneq ($(shell cat $(STAMP) 2>/dev/null),$(abspath $(HAKO)))
+  $(shell mkdir -p $(B); rm -f spel web/spel.wasm $(B)/test_chain $(B)/test_net; echo '$(abspath $(HAKO))' > $(STAMP))
+endif
+
 # no -ffast-math: training checks the loss for NaN, and fast-math may assume there is none
 spel: cli/spel.c $(SRC) $(HDR)
 	@[ -f $(HAKO)/src/train.c ] || { echo "no hako engine at $(HAKO): git clone https://github.com/mithraeums/hako $(HAKO), or make HAKO=/path/to/hako"; exit 1; }
 	$(CC) -O3 $(FLAGS) -ffp-contract=fast $(ARCH) -o $@ cli/spel.c $(SRC) -lm -lpthread $(LIBS)
 
-B := build
 SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,undefined -x c - -o /dev/null 2>/dev/null && echo -fsanitize=address,undefined)
 $(B):
 	mkdir -p $(B)
@@ -86,7 +95,20 @@ test-gpu-web: web/spel.wasm
 	@command -v deno >/dev/null || { echo "test-gpu-web: no deno, skipped"; exit 0; }; \
 	deno run --unstable-webgpu --allow-read web/test-gpu.mjs
 
+# engine.pin: the hako release a deploy builds on, checked by sum. `make pinned` takes it
+# into build/ (from the checkout next door when it has the tag, else GitHub); `make test
+# HAKO=build/hako-vX.Y.Z` runs the gates on it; `make pin TAG=` moves it to a tagged release
+PIN_TAG := $(firstword $(shell grep '^v' engine.pin 2>/dev/null | head -1))
+PINNED  := $(B)/hako-$(PIN_TAG)
+pinned:
+	@HAKO=$(HAKO) sh tools/engine.sh fetch $(PINNED) >/dev/null && echo "pinned: hako $(PIN_TAG) in $(PINNED)"
+pin:
+	@[ -n "$(TAG)" ] || { echo "usage: make pin TAG=vX.Y.Z"; exit 1; }
+	@HAKO=$(HAKO) sh tools/engine.sh pin $(TAG)
+apart-test:
+	@sh tools/apart-test.sh
+
 clean:
 	rm -rf spel $(B) web/spel.wasm
 
-.PHONY: test werror-check gpu-check cross-check clean wasm test-web test-gpu-web
+.PHONY: test werror-check gpu-check cross-check clean wasm test-web test-gpu-web pinned pin apart-test

@@ -2,6 +2,15 @@
 
 All notable changes to Spelaeum (`spel`).
 
+## [v0.0.3] - 2026-12-10
+
+### changed
+- a deploy builds on the hako engine release `engine.pin` names, checked by sum, never on the engine checkout next door as it happens to be: an engine edit not yet pushed could ship in a deploy that way (the coordinator ran an untagged engine from 11-30). `tools/engine.sh` takes the tag from the checkout when it has it (git archive, so the checkout's own edits stay out) or from GitHub's tarball, and refuses any engine whose sum is not the pinned one, leaving nothing behind to build from. `deploy.sh` builds `spel.wasm` on it too; `HAKO=path ./deploy.sh` still deploys another engine, and says so. Local `make` still builds against the checkout, for work on both at once
+
+### added
+- `make pinned` takes the pinned engine into `build/`, `make test HAKO=build/hako-vX.Y.Z` runs the gates on it, and `make pin TAG=vX.Y.Z` moves `engine.pin` to a tagged engine release. a build against another `HAKO` than the last starts over: a release taken by git archive dates its files at the commit, older than what was built from the checkout, so make would have kept the old binary. the page test counts `spel.wasm` as there when the Makefile builds it, since such a switch throws it away
+- `make apart-test`: the tag is taken and the checkout's unpushed edit is not, another sum is refused from the checkout or the tarball, `make pin` takes only a tag, a switch of engine rebuilds, and `deploy.sh` names no checkout. it fails on v0.0.2
+
 ## [v0.0.2] - 2026-12-06
 
 ### changed

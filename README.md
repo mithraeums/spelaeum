@@ -78,7 +78,7 @@ The whole protocol is in the comment at the top of [`src/chain.h`](src/chain.h).
 
 ## Build
 
-`spel` is built on the trainer of the [hako](https://github.com/mithraeums/hako) engine, checked out next to this repo.
+`spel` is built on the trainer of the [hako](https://github.com/mithraeums/hako) engine, checked out next to this repo. A deploy builds on the engine release `engine.pin` names instead, checked by sum (`make pinned`, `make pin TAG=vX.Y.Z`).
 
 ```sh
 git clone https://github.com/mithraeums/hako
