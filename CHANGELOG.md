@@ -2,6 +2,15 @@
 
 All notable changes to Spelaeum (`spel`).
 
+## [v0.0.4] - 2026-12-20
+
+### fixed
+- a deploy stopped halfway on the box: v0.0.3's build stamp found none in the fresh stage, took that for a switch of engine and removed `web/spel.wasm` before the install, so the new `spel` was installed and the old one kept running. the stage now carries the page as `page/`, out of the Makefile's reach, and the box installs `page/*` (the page test holds that to what Caddy lets through)
+- the box made the Hugging Face venv over again each deploy: it looked for `hf` without sudo in a folder only the service user reads
+
+### added
+- `./deploy.sh stage DIR` writes what a deploy sends into DIR, with no ssh, and `make test-deploy` builds it the way the box does and checks every page file is still there. it fails on v0.0.3's layout
+
 ## [v0.0.3] - 2026-12-10
 
 ### changed

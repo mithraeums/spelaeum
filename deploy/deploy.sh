@@ -11,6 +11,7 @@
 #                            else), asked for here and sent over ssh stdin only
 #   ./deploy.sh status       the service and its last log lines
 #   ./deploy.sh box          what the box has: cores, memory, disk
+#   ./deploy.sh stage DIR    what a deploy sends, into DIR, with no ssh (tests/test_deploy.sh)
 # KEY=path, HOST=user@host, CAVE=dir and REPO=org/name override the defaults. HAKO=path
 # deploys another engine than the pinned release, and says so.
 set -eu
@@ -58,7 +59,8 @@ for f in chain.cfg genesis.mlf2 ids.bin tip tip.mlf2; do sudo touch /var/lib/spe
 sudo chown -R spelaeum:spelaeum /var/lib/spelaeum'
 	echo "chain: on the box, $(du -sh "$CAVE" | cut -f1)"; exit ;;
 deploy) need_key ;;
-*) echo "usage: $0 [deploy | mirror | chain | hf | status | box]"; exit 2 ;;
+stage) [ $# = 2 ] || { echo "usage: $0 stage DIR"; exit 2; } ;;
+*) echo "usage: $0 [deploy | mirror | chain | hf | status | box | stage DIR]"; exit 2 ;;
 esac
 
 # the engine is the release engine.pin names, never the checkout next door as it is (12-09:
@@ -78,13 +80,16 @@ else
 fi
 [ -f "$hako/src/train.c" ] || { echo "no hako engine at $hako (HAKO=path ./deploy.sh)"; exit 1; }
 (cd "$here" && make wasm HAKO="$hrel" >/dev/null)
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-mkdir -p "$stage/web" "$stage/hako"
+if [ "${1:-deploy}" = stage ]; then stage=$2; mkdir -p "$stage"
+else stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT; fi
+# the page goes as page/, out of the Makefile's reach: the box's `make spel` finds no build
+# stamp in a fresh stage, takes it for an engine switch and removes web/spel.wasm (12-10)
+mkdir -p "$stage/page" "$stage/hako"
 cp -R "$here/Makefile" "$here/cli" "$here/src" "$here/deploy" "$stage/"
-cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/web/"
+cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/page/"
 cp -R "$hako/src" "$hako/include" "$hako/cli" "$hako/Makefile" "$stage/hako/"
 rm -f "$stage"/src/*.o "$stage"/hako/src/*.o
+[ "${1:-deploy}" = stage ] && exit 0
 tar -C "$stage" -czf - . | on_box 'rm -rf /tmp/spelaeum && mkdir -p /tmp/spelaeum && tar -C /tmp/spelaeum -xzf -'
 on_box 'set -e
 cd /tmp/spelaeum
@@ -95,14 +100,14 @@ make spel HAKO=hako
 make -C hako hakm >/dev/null   # the engine, for the samples on the progress page (after.sh)
 id spelaeum >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin spelaeum
 sudo install -d -o spelaeum -g spelaeum -m 750 /var/lib/spelaeum
-[ -x /var/lib/spelaeum/venv/bin/hf ] || { sudo -u spelaeum python3 -m venv /var/lib/spelaeum/venv && sudo -u spelaeum /var/lib/spelaeum/venv/bin/pip install -q huggingface_hub; }
+sudo test -x /var/lib/spelaeum/venv/bin/hf || { sudo -u spelaeum python3 -m venv /var/lib/spelaeum/venv && sudo -u spelaeum /var/lib/spelaeum/venv/bin/pip install -q huggingface_hub; }
 sudo install -m 755 spel /usr/local/bin/spel
 sudo install -d /usr/local/lib/spelaeum
 sudo install -m 755 deploy/after.sh /usr/local/lib/spelaeum/after.sh
 sudo install -m 755 hako/hakm /usr/local/lib/spelaeum/hakm
 sudo install -m 644 deploy/spelaeum.service /etc/systemd/system/spelaeum.service
 sudo install -d /var/www/spelaeum /etc/caddy/sites
-sudo install -m 644 web/index.html web/worker.js web/trainer.js web/wasi.js web/gpu.js web/spel.wasm web/icon.svg web/og.png web/apple-touch-icon.png web/manifest.json web/icon-192.png web/icon-512.png /var/www/spelaeum/
+sudo install -m 644 page/* /var/www/spelaeum/
 sudo install -m 644 deploy/spelaeum.caddy /etc/caddy/sites/spelaeum.caddy
 # the relay owns /etc/caddy/Caddyfile; it imports the sites folder (hako-studio relay/deploy/Caddyfile)
 grep -q "^import /etc/caddy/sites/\*.caddy" /etc/caddy/Caddyfile || sudo sed -i "1i import /etc/caddy/sites/*.caddy" /etc/caddy/Caddyfile

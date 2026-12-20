@@ -39,7 +39,8 @@ if man: asked |= {i['src'] for i in man.get('icons', [])}
 asked.discard('index.html')
 
 sent = set(re.findall(r'"\$here/web/([^"]+)"', deploy)) - {'index.html'}
-inst = set(re.findall(r'web/(\S+)', re.search(r'sudo install -m 644 (web/.*) /var/www/spelaeum/', deploy).group(1))) - {'index.html'}
+# the box installs the stage's page/ whole, and page/ holds what deploy.sh sends (v0.0.4)
+inst = sent if re.search(r'sudo install -m 644 page/\* /var/www/spelaeum/', deploy) else set()
 let = {p.lstrip('/') for p in re.search(r'@page path (.*)', caddy).group(1).split()} - {'', 'index.html'}
 # spel.wasm is built (make wasm, which deploy.sh runs), and a build against another engine
 # throws it away: the Makefile building it counts as having it

@@ -107,8 +107,11 @@ pin:
 	@HAKO=$(HAKO) sh tools/engine.sh pin $(TAG)
 apart-test:
 	@sh tools/apart-test.sh
+# what deploy.sh sends, built the way the box builds it, the page still whole after (needs wasi-sdk)
+test-deploy:
+	@sh tests/test_deploy.sh
 
 clean:
 	rm -rf spel $(B) web/spel.wasm
 
-.PHONY: test werror-check gpu-check cross-check clean wasm test-web test-gpu-web pinned pin apart-test
+.PHONY: test werror-check gpu-check cross-check clean wasm test-web test-gpu-web pinned pin apart-test test-deploy
