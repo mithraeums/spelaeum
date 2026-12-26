@@ -17,6 +17,7 @@
 #include "bpe.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -85,6 +86,39 @@ static const char *line_of(const char *path) {
 	l[strcspn(l, "\n")] = 0;
 	return l;
 }
+/* a stand-in for a coordinator on 127.0.0.1:port: each of the n answers in turn, one a connection,
+   once the request is read whole; then it ends. Its pid, or -1 */
+static pid_t answer_with(int port, const char *const *answers, int n) {
+	int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (ls < 0 || setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 4)) {
+		if (ls >= 0) close(ls);
+		return -1;
+	}
+	fflush(NULL);
+	pid_t pid = fork();
+	if (pid != 0) { close(ls); return pid; }
+	for (int i = 0; i < n; i++) {
+		int c = accept(ls, NULL, NULL);
+		if (c < 0) _exit(1);
+		char buf[16384], *body = NULL;
+		size_t have = 0;
+		long long len = 0;
+		for (;;) {
+			ssize_t r = read(c, buf + have, sizeof buf - 1 - have);
+			if (r <= 0) break;
+			have += (size_t)r; buf[have] = 0;
+			if (!body && (body = strstr(buf, "\r\n\r\n"))) { char *cl = strstr(buf, "Content-Length:"); len = cl ? atoll(cl + 15) : 0; body += 4; }
+			if ((body && (long long)(have - (size_t)(body - buf)) >= len) || have == sizeof buf - 1) break;
+		}
+		if (write(c, answers[i], strlen(answers[i])) < 0) _exit(1);
+		close(c);
+	}
+	_exit(0);
+}
+
 static int count_dlt(const char *dir) {
 	char cmd[700];
 	snprintf(cmd, sizeof cmd, "ls '%s/pending' 2>/dev/null | grep -c '\\.dlt$'", dir);
@@ -255,6 +289,27 @@ int main(void) {
 	ck(http(a) == 404, "curl and the trainers, which never ask for a page, still get a 404");
 	snprintf(a, sizeof a, "-H 'Accept: text/html' '%schain.cfg'", url);
 	ck(http(a) == 200, "and a file this serves is served to a browser too");
+	/* the data a stripe at a time, as a tab takes it: the index, then a byte range of ids.bin */
+	snprintf(a, sizeof a, "'%sids.idx'", url);
+	ck(http(a) == 200, "the data's index is served (serve makes it for a chain made before it)");
+	{
+		char rp[300], ip[300], cmd[1400], code[16] = "";
+		snprintf(rp, sizeof rp, "build/test_net-%ld.range", pid); snprintf(ip, sizeof ip, "%s/ids.bin", S);
+		snprintf(cmd, sizeof cmd, "curl -s -r 16-271 -o '%s' -w '%%{http_code}' '%sids.bin'", rp, url);
+		FILE *pp = popen(cmd, "r");
+		if (pp) { if (!fgets(code, sizeof code, pp)) code[0] = 0; pclose(pp); }
+		unsigned char want[256], got[257];
+		FILE *fi = fopen(ip, "rb"), *fr = fopen(rp, "rb");
+		int same = fi && fr && fseek(fi, 16, SEEK_SET) == 0 && fread(want, 1, 256, fi) == 256 && fread(got, 1, 257, fr) == 256 && !memcmp(want, got, 256);
+		if (fi) fclose(fi);
+		if (fr) fclose(fr);
+		remove(rp);
+		ck(!strcmp(code, "206") && same, "a byte range of the data: 206, those bytes and no more");
+		snprintf(a, sizeof a, "-r 999999999-999999999 '%sids.bin'", url);
+		ck(http(a) == 416, "a range past its end: 416");
+		snprintf(a, sizeof a, "-r 0-3,8-11 '%sids.bin'", url);
+		ck(http(a) == 200, "two spans in one range: the whole file, as HTTP allows");
+	}
 	snprintf(a, sizeof a, "-X DELETE '%stip'", url);
 	ck(http(a) == 405, "only GET and POST");
 	snprintf(b, sizeof b, "build/test_net-%ld.junk", pid);
@@ -351,6 +406,9 @@ int main(void) {
 		free(ab);
 		kill(s5, SIGTERM);
 		waitpid(s5, NULL, 0);
+		char cmd[700];
+		snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", S5, M5);
+		if (system(cmd) != 0) fails++;
 	}
 	{	/* rule 3: the round is never closed for checks, and seals on the clock */
 		char M6[300], u6[64], d6[65];
@@ -364,6 +422,9 @@ int main(void) {
 		ck(up && !checking, "rule 3: block 1 on the clock, the round never closed for checks");
 		kill(s6, SIGTERM);
 		waitpid(s6, NULL, 0);
+		char cmd[700];
+		snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", S6, M6);
+		if (system(cmd) != 0) fails++;
 	}
 	{	/* a client sending its headers a byte at a time is dropped after NET_HEAD_S seconds */
 		signal(SIGPIPE, SIG_IGN);
@@ -413,8 +474,8 @@ int main(void) {
 		ck(up && net_mirror(S2, MI, 100, NULL) == 0, "ten blocks, and the mirror laid out: every block and a snapshot at 10");
 		snprintf(x, sizeof x, "%s/blocks/000001.blk", S2); snprintf(y, sizeof y, "%s/blocks/000/000001.blk", MI);
 		int same = same_file(x, y);
-		static const char *top[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin", "tip", "tip.mlf2" };
-		for (int i = 0; i < 6; i++) { snprintf(x, sizeof x, "%s/%s", S2, top[i]); snprintf(y, sizeof y, "%s/%s", MI, top[i]); same &= same_file(x, y); }
+		static const char *top[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin", "ids.idx", "tip", "tip.mlf2" };
+		for (int i = 0; i < 7; i++) { snprintf(x, sizeof x, "%s/%s", S2, top[i]); snprintf(y, sizeof y, "%s/%s", MI, top[i]); same &= same_file(x, y); }
 		ck(same, "the mirror is the chain's own files, its blocks in folders of a thousand");
 		for (int h = 11; up && h <= 12; h++) up = ch_train(S2, "dee", KEY("dee"), hx) == 0 && ch_seal(S2) == 0;
 		char *added = NULL; size_t al = 0;
@@ -565,7 +626,62 @@ int main(void) {
 		snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s' '%s' '%s' '%s'", S3, MA, MB, MC, out);
 		if (system(cmd) != 0) fails++;
 	}
+	{   /* a coordinator that gives no answer, as while a deploy restarts it: the delta goes again until
+	       one comes, then never again; the coordinator's own word on a round is final. Before, a 502 from
+	       the box's proxy was a refusal and the job was lost. Last, as its waits would let the rounds
+	       on the clock above seal under their checks */
+		char X[300], dl[400], ux[64], hx[65];
+		snprintf(X, sizeof X, "build/test_net-%ld-resend", pid);
+		snprintf(a, sizeof a, "%s/pending", X);
+		mkdir(X, 0755); mkdir(a, 0755);
+		memset(hx, 'a', 64); hx[64] = 0;
+		snprintf(dl, sizeof dl, "%s/pending/%s.dlt", X, hx);
+		snprintf(ux, sizeof ux, "http://127.0.0.1:%d", port + 9);
+		const char *again[] = {
+			"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+			"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbusy\n",
+			"HTTP/1.1 200 OK\r\nContent-Length: 65\r\nConnection: close\r\n\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+		};
+		const char *full[] = { "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nthis round is full\n" };
+		const char *had[] = { "HTTP/1.1 400 Bad Request\r\nContent-Length: 66\r\nConnection: close\r\n\r\nrefused: this key already has a delta on that shard in this round\n" };
+		FILE *f = fopen(dl, "wb");
+		for (int i = 0; f && i < 1000; i++) fputc(i & 255, f);
+		if (f) fclose(f);
+		setenv("SPEL_RESEND", "1", 1);
+		fprintf(stderr, "(the answers and waits below are expected)\n");
+		int st = -1;
+		time_t s0 = time(NULL);
+		pid_t ps = answer_with(port + 9, again, 3);
+		int r = ps > 0 ? net_send(ux, X, hx, (long long)time(NULL) + 60) : -9;
+		if (ps > 0) waitpid(ps, &st, 0);
+		ck(r == 0 && access(dl, F_OK) != 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && time(NULL) - s0 >= 2,
+		   "a delta with no answer (a 502 from the proxy, then busy) goes again until it is taken, and leaves the copy");
+		if ((f = fopen(dl, "wb"))) { fputs("a delta", f); fclose(f); }
+		ps = answer_with(port + 9, full, 1);
+		r = ps > 0 ? net_send(ux, X, hx, (long long)time(NULL) + 60) : -9;
+		if (ps > 0) waitpid(ps, &st, 0);
+		ck(r == -1 && access(dl, F_OK) == 0, "a round that cannot take it is the coordinator's word: sent once, and kept");
+		ps = answer_with(port + 9, had, 1);
+		r = ps > 0 ? net_send(ux, X, hx, (long long)time(NULL) + 60) : -9;
+		if (ps > 0) waitpid(ps, &st, 0);
+		ck(r == 1, "a job in already says so, for the trainer to go on with the next");
+		s0 = time(NULL);
+		r = net_send(ux, X, hx, (long long)time(NULL) + 3);   /* nobody there, as between a deploy's stop and start */
+		ck(r == -1 && time(NULL) - s0 >= 2 && time(NULL) - s0 <= 10, "with nobody there it goes again until the round closes, then gives up");
+		unsetenv("SPEL_RESEND");
+		char cmd[400];
+		snprintf(cmd, sizeof cmd, "rm -rf '%s'", X);
+		if (system(cmd) != 0) fails++;
+	}
 	{ char cmd[900]; snprintf(cmd, sizeof cmd, "rm -rf 'build/test_net-%ld-coord' 'build/test_net-%ld-trainer' 'build/test_net-%ld.txt' 'build/test_net-%ld.mlf2' 'build/test_net-%ld.mlf2.opt'", pid, pid, pid, pid, pid); if (system(cmd) != 0) fails++; }
+	{	/* nothing of this run stays in build/: four chains a run had piled up there, 230 by 12-25, 229 MB in iCloud */
+		char pre[64]; int left = 0, pl = snprintf(pre, sizeof pre, "test_net-%ld", pid);
+		DIR *bd = opendir("build");
+		for (struct dirent *e; bd && (e = readdir(bd)) != NULL; )
+			if (!strncmp(e->d_name, pre, (size_t)pl) && (e->d_name[pl] == '-' || e->d_name[pl] == '.')) { printf("  left: build/%s\n", e->d_name); left++; }
+		if (bd) closedir(bd);
+		ck(bd && left == 0, "it leaves nothing in build/");
+	}
 	printf(fails ? "test_net: %d FAILED\n" : "test_net: all passed\n", fails);
 	return fails != 0;
 }

@@ -166,8 +166,10 @@ int ch_load_config(const char *dir, ch_config *c) {
 
 typedef struct { char magic[4]; uint32_t version; uint64_t n; } ids_head;
 /* the training tokens, read a window at a time and never held whole: in a browser
- * there is no mmap, and a tab on a phone has no room for the file twice */
-typedef struct { int fd, open; int64_t n; ids_head h; } ch_ids;
+ * there is no mmap, and a tab on a phone has no room for the file twice. A copy with
+ * ids.idx in place of ids.bin (a tab's) holds only the stripes it fetched, stripe k in
+ * ids/k, each checked against the index every time it is read; fd is then the index */
+typedef struct { int fd, open, part, stripe; int64_t n; ids_head h; char dir[PATHN]; } ch_ids;
 
 static int pread_all(int fd, void *buf, size_t len, off_t off) {
 	char *p = buf;
@@ -179,10 +181,52 @@ static int pread_all(int fd, void *buf, size_t len, off_t off) {
 	}
 	return 0;
 }
-/* n tokens from token `at` */
+/* stripe k of a copy that holds stripes into buf (a stripe's room), when it is the one the
+ * index names: its length in tokens, or -1 when it is not here, short or not the chain's */
+static int64_t stripe_read(const ch_ids *d, int64_t k, int *buf, int quiet) {
+	int64_t lo = k * d->stripe, len = d->n - lo < d->stripe ? d->n - lo : d->stripe;
+	char name[48], path[PATHN];
+	unsigned char want[32], got[32];
+	snprintf(name, sizeof name, "ids/%lld", (long long)k);
+	if (k < 0 || lo >= d->n || pj(path, d->dir, name)) return -1;
+	int f = open(path, O_RDONLY), here = f >= 0;
+	struct stat st;
+	int ok = here && fstat(f, &st) == 0 && st.st_size == (off_t)(len * 4) && !pread_all(f, buf, (size_t)len * 4, 0) &&
+	         !pread_all(d->fd, want, 32, (off_t)(sizeof(ids_head) + (uint64_t)k * 32));
+	if (here) close(f);
+	if (ok) { sha256(buf, (size_t)len * 4, got); ok = !memcmp(got, want, 32); }
+	if (!ok && !quiet) fprintf(stderr, "chain: stripe %lld of the data is %s\n", (long long)k, here ? "not the chain's" : "not here");
+	return ok ? len : -1;
+}
+/* n tokens from token `at`; in a copy that holds stripes, from inside one stripe, as every
+ * window is (ch_window) */
 static int ids_read(const ch_ids *d, int64_t at, int64_t n, int *out) {
 	if (!d->open || at < 0 || n < 0 || at > d->n - n) return -1;
-	return pread_all(d->fd, out, (size_t)n * sizeof(int), (off_t)(sizeof(ids_head) + (uint64_t)at * sizeof(int)));
+	if (!d->part) return pread_all(d->fd, out, (size_t)n * sizeof(int), (off_t)(sizeof(ids_head) + (uint64_t)at * sizeof(int)));
+	int64_t k = at / d->stripe, lo = k * d->stripe;
+	int *buf = malloc((size_t)d->stripe * sizeof(int));
+	int64_t len = buf ? stripe_read(d, k, buf, 0) : -1;
+	int ok = len >= 0 && at + n <= lo + len;
+	if (ok) memcpy(out, buf + (at - lo), (size_t)n * sizeof(int));
+	free(buf);
+	return ok ? 0 : -1;
+}
+static int cmp_i64(const void *a, const void *b) { int64_t x = *(const int64_t *)a, y = *(const int64_t *)b; return (x > y) - (x < y); }
+/* the stripes that windows starting at `at` read and this copy lacks or holds damaged, on
+ * stdout as one line, "need K K ...", for the page to fetch before it runs the command
+ * again: 1 when it printed, 0 when it has them all (a whole copy always has), -1 */
+static int ids_need(const ch_ids *d, const int64_t *at, int n) {
+	if (!d->part || n <= 0) return 0;
+	int64_t *ks = malloc((size_t)n * sizeof *ks);
+	int *buf = malloc((size_t)d->stripe * sizeof(int)), missing = 0;
+	if (!ks || !buf) { free(ks); free(buf); return -1; }
+	for (int i = 0; i < n; i++) ks[i] = at[i] / d->stripe;
+	qsort(ks, (size_t)n, sizeof *ks, cmp_i64);
+	for (int i = 0; i < n; i++)
+		if ((!i || ks[i] != ks[i - 1]) && stripe_read(d, ks[i], buf, 1) < 0) printf(missing++ ? " %lld" : "need %lld", (long long)ks[i]);
+	if (missing) { printf("\n"); fflush(stdout); }
+	free(ks); free(buf);
+	return missing > 0;
 }
 
 /* The data's hash: sha256 of "spelaeum data\n", the head, then the sha256 of every
@@ -190,13 +234,24 @@ static int ids_read(const ch_ids *d, int64_t at, int64_t n, int *out) {
  * a stripe index would hold, so a trainer can check one stripe it fetched alone
  * against the chain, without the whole file. From the tokens in memory (ids), or
  * read from d a run of stripes at a time. */
-static int data_hash(const ids_head *h, const int *ids, const ch_ids *d, int stripe, unsigned char out[32]) {
+static int data_hash(const ids_head *h, const int *ids, const ch_ids *d, int stripe, unsigned char out[32], unsigned char *hs) {
 	enum { RUN = 64 };
-	int *buf = ids ? NULL : malloc((size_t)stripe * RUN * sizeof(int));
-	if (!ids && !buf) return -1;
 	sha256_ctx c; sha256_init(&c);
 	sha256_add(&c, "spelaeum data\n", 14);
 	sha256_add(&c, h, sizeof *h);
+	if (d && d->part) {   /* the index: the stripes' hashes in order, after the head */
+		unsigned char run[32 * 256];
+		uint64_t k = (h->n + (uint64_t)stripe - 1) / (uint64_t)stripe;
+		for (uint64_t at = 0; at < k; at += 256) {
+			size_t m = (size_t)(k - at < 256 ? k - at : 256) * 32;
+			if (pread_all(d->fd, run, m, (off_t)(sizeof *h + at * 32))) return -1;
+			sha256_add(&c, run, m);
+		}
+		sha256_done(&c, out);
+		return 0;
+	}
+	int *buf = ids ? NULL : malloc((size_t)stripe * RUN * sizeof(int));
+	if (!ids && !buf) return -1;
 	for (uint64_t at = 0; at < h->n; at += (uint64_t)stripe * RUN) {
 		uint64_t run = h->n - at < (uint64_t)stripe * RUN ? h->n - at : (uint64_t)stripe * RUN;
 		const int *p = ids ? ids + at : buf;
@@ -206,6 +261,7 @@ static int data_hash(const ids_head *h, const int *ids, const ch_ids *d, int str
 			unsigned char sh[32];
 			sha256(p + o, (size_t)k * sizeof(int), sh);
 			sha256_add(&c, sh, 32);
+			if (hs) memcpy(hs + (at + o) / (uint64_t)stripe * 32, sh, 32);
 		}
 	}
 	sha256_done(&c, out);
@@ -213,21 +269,23 @@ static int data_hash(const ids_head *h, const int *ids, const ch_ids *d, int str
 	return 0;
 }
 
-static int ids_open(const char *dir, ch_ids *d) {
-	char path[PATHN];
-	if (pj(path, dir, "ids.bin")) return -1;
-	int fd = open(path, O_RDONLY);
+static int ids_open(const char *dir, int stripe, ch_ids *d) {
+	char path[PATHN], ip[PATHN];
+	if (pj(path, dir, "ids.bin") || pj(ip, dir, "ids.idx") || stripe < 1) return -1;
+	int striped = access(path, F_OK) != 0 && access(ip, F_OK) == 0;   /* a tab's copy: the index, and the stripes it fetched */
+	const char *fp = striped ? ip : path;
+	int fd = open(fp, O_RDONLY);
 	struct stat st;
 	if (fd < 0 || fstat(fd, &st) != 0) { perror(path); if (fd >= 0) close(fd); return -1; }
 	ids_head *h = &d->h;
 	uint64_t size = (uint64_t)st.st_size;
-	if (size < sizeof *h || pread_all(fd, h, sizeof *h, 0) || memcmp(h->magic, "HKID", 4) || h->version != CH_VERSION ||
-	    h->n > (size - sizeof *h) / 4 || sizeof *h + h->n * 4 != size) {
-		fprintf(stderr, "chain: %s is damaged\n", path);
-		close(fd); return -1;
-	}
-	d->fd = fd; d->open = 1;
+	int bad = size < sizeof *h || pread_all(fd, h, sizeof *h, 0) || memcmp(h->magic, "HKID", 4) || h->version != CH_VERSION;
+	if (!bad && striped) bad = h->n > (1ull << 50) || sizeof *h + (h->n + (uint64_t)stripe - 1) / (uint64_t)stripe * 32 != size;
+	else if (!bad) bad = h->n > (size - sizeof *h) / 4 || sizeof *h + h->n * 4 != size;
+	if (bad) { fprintf(stderr, "chain: %s is damaged\n", fp); close(fd); return -1; }
+	d->fd = fd; d->open = 1; d->part = striped; d->stripe = stripe;
 	d->n = (int64_t)h->n;
+	snprintf(d->dir, sizeof d->dir, "%s", dir);
 	return 0;
 }
 static void ids_close(ch_ids *d) { if (d->open) close(d->fd); d->open = 0; }
@@ -695,6 +753,7 @@ int ch_init(const char *dir, const char *model, const char *opt, const char *dat
 	int64_t n = 0;
 	char *text = NULL;
 	int *ids = NULL;
+	unsigned char *hs = NULL;
 	if (!m || job_size(m, p) < 0) goto out;
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST) { perror(dir); goto out; }
 	if (pj(path, dir, "chain.cfg")) goto out;
@@ -717,8 +776,12 @@ int ch_init(const char *dir, const char *model, const char *opt, const char *dat
 	ids_head ih = { {'H','K','I','D'}, CH_VERSION, (uint64_t)n };
 	part ps[2] = { { &ih, sizeof ih }, { ids, (size_t)n * sizeof(int) } };
 	unsigned char dh[32], gh[32];
+	uint64_t nst = ((uint64_t)n + (uint64_t)p->stripe - 1) / (uint64_t)p->stripe;
+	if (!(hs = malloc(nst * 32 + 1))) goto out;
 	if (pj(path, dir, "ids.bin") || write_hashed(path, ps, 2, dh)) goto out;
-	if (data_hash(&ih, ids, NULL, p->stripe, dh)) goto out;
+	if (data_hash(&ih, ids, NULL, p->stripe, dh, hs)) goto out;
+	part pi[2] = { { &ih, sizeof ih }, { hs, nst * 32 } };   /* what a tab checks each stripe it fetches against */
+	if (pj(path, dir, "ids.idx") || write_hashed(path, pi, 2, NULL)) goto out;
 	if (genesis_hash(dir, p, dh, gh)) goto out;
 	params_text(p, txt, sizeof txt);
 	sha256_hex(dh, hx); sha256_hex(gh, hx2);
@@ -733,7 +796,7 @@ int ch_init(const char *dir, const char *model, const char *opt, const char *dat
 	if (p->trunk) fprintf(stderr, "chain: every %s block is a trunk round: every job trains the trunk, the experts frozen\n", p->trunk == 1 ? "" : "Nth");
 	rc = 0;
 out:
-	free(text); free(ids); free(blob);
+	free(text); free(ids); free(blob); free(hs);
 	tr_free(m);
 	return rc;
 }
@@ -811,7 +874,7 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 	if (!name_ok(trainer)) { fprintf(stderr, "chain: a trainer name is 1-31 of a-z A-Z 0-9 - _ .\n"); return -1; }
 	ch_config c; ch_ids d = {0};
 	uint64_t height; unsigned char parent[32];
-	if (ch_load_config(dir, &c) || ch_tip(dir, &height, parent) || ids_open(dir, &d)) { ids_close(&d); return -1; }
+	if (ch_load_config(dir, &c) || ch_tip(dir, &height, parent) || ids_open(dir, c.p.stripe, &d)) { ids_close(&d); return -1; }
 	tr_model *m = load_tip(dir, NULL, NULL, NULL);
 	int rc = -1, T = m ? tr_cfg(m)->ctx : 0, B = c.p.batch, moe = c.p.experts > 0, nu = m ? job_size(m, &c.p) : -1;
 	int trunk = trunk_round(&c.p, height + 1);
@@ -819,6 +882,7 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 	float *base = m ? malloc(np * sizeof(float)) : NULL;
 	int *in = malloc((size_t)B * T * sizeof(int) + 1), *tg = malloc((size_t)B * T * sizeof(int) + 1);
 	int *win = malloc((size_t)(T + 1) * sizeof(int) + 1);
+	int64_t *wat = NULL;   /* the job's window starts */
 	uint32_t *un = nu > 0 ? malloc((size_t)nu * sizeof *un) : NULL;
 	if (!m || !base || !in || !tg || !win || !un || (nu = job_units(m, &c.p, height + 1, parent, key->pk, un)) < 1) goto out;
 	if (too_short(d.n, c.p.shards, c.p.stripe, T)) { fprintf(stderr, "chain: the data is too short for this model\n"); goto out; }
@@ -847,6 +911,17 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 	if (job) { unsigned char jb[4] = { (unsigned char)job, (unsigned char)(job >> 8), (unsigned char)(job >> 16), (unsigned char)(job >> 24) }; sha256_add(&sc, jb, 4); }
 	sha256_done(&sc, jh);
 	uint64_t rng = h64(jh);
+	/* every window the job reads, worked out first (a cold trainer's priming draws its own): a copy
+	 * that holds stripes names the ones it lacks and stops before any work */
+	int cold = !strcmp(from, "cold"), nw = c.p.steps * B;
+	uint64_t prng = rng ^ 0x7072696d65ull;
+	if (!(wat = malloc((size_t)nw * 2 * sizeof *wat))) goto out;
+	for (int i = 0; i < nw; i++) {
+		wat[i] = ch_window(d.n, c.p.shards, c.p.stripe, (int)shard, mix(rng + (uint64_t)i), T);
+		wat[nw + i] = ch_window(d.n, c.p.shards, c.p.stripe, (int)shard, mix(prng + (uint64_t)i), T);
+	}
+	int need = ids_need(&d, wat, cold ? 2 * nw : nw);   /* the job's windows, and when cold its priming's */
+	if (need) { rc = need > 0 ? 2 : -1; goto out; }
 	float *p = tr_params(m);
 	memcpy(base, p, np * sizeof(float));
 	int warm = c.p.steps / 10 > 0 ? c.p.steps / 10 : 1;
@@ -880,13 +955,11 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 	/* cold, no optimizer of its own or the genesis one: a job's worth of steps at lr 0 first, so its
 	 * moments hold real gradients. Fresh moments make every step about lr in every weight, and a
 	 * cold trainer's first jobs made the loss worse (by 0.2 on block 59 of the first chain, 0.03
-	 * better primed). Its own randomness, so the job's windows are the job's */
-	uint64_t prng = rng ^ 0x7072696d65ull;
-	for (int s = 0; !strcmp(from, "cold") && s < c.p.steps; s++) {
+	 * better primed). Its own randomness (wat after the job's), so the job's windows are the job's */
+	for (int s = 0; cold && s < c.p.steps; s++) {
 		tr_zero_grad(m);
 		for (int b = 0; b < B; b++) {
-			int64_t at = ch_window(d.n, c.p.shards, c.p.stripe, (int)shard, mix(prng++), T);
-			if (ids_read(&d, at, T + 1, win)) { fprintf(stderr, "train: could not read the data\n"); goto out; }
+			if (ids_read(&d, wat[nw + s * B + b], T + 1, win)) { fprintf(stderr, "train: could not read the data\n"); goto out; }
 			memcpy(in + (size_t)b * T, win, (size_t)T * sizeof(int));
 			memcpy(tg + (size_t)b * T, win + 1, (size_t)T * sizeof(int));
 		}
@@ -909,8 +982,7 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 		           : lo_lr + 0.5f * (lr - lo_lr) * (1 + cosf(3.14159265f * (s - warm) / (float)(c.p.steps - warm > 0 ? c.p.steps - warm : 1)));
 		tr_zero_grad(m);
 		for (int b = 0; b < B; b++) {
-			int64_t at = ch_window(d.n, c.p.shards, c.p.stripe, (int)shard, mix(rng++), T);
-			if (ids_read(&d, at, T + 1, win)) { fprintf(stderr, "train: could not read the data\n"); goto out; }
+			if (ids_read(&d, wat[s * B + b], T + 1, win)) { fprintf(stderr, "train: could not read the data\n"); goto out; }
 			memcpy(in + (size_t)b * T, win, (size_t)T * sizeof(int));
 			memcpy(tg + (size_t)b * T, win + 1, (size_t)T * sizeof(int));
 		}
@@ -927,6 +999,7 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 		tr_adamw(m, rate, 0.0f, 0.9f, 0.95f, 1e-8f);
 		if ((s + 1) % every == 0 || s + 1 == c.p.steps) fprintf(stderr, "  step %d/%d  loss %.4f\n", s + 1, c.p.steps, loss);
 	}
+	rng += (uint64_t)nw;   /* as the windows drew it: the optimizer file keeps it */
 	p = tr_params(m);   /* the trained weights: they stay on the GPU while it trains */
 	size_t nd = 0;   /* base is the delta now, packed unit by unit: the write never passes the read */
 	for (int k = 0; k < nu; k++) {
@@ -966,7 +1039,7 @@ int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int jo
 	if (pj(final, dir, name) || rename(path, final) != 0) { perror(final); remove(path); goto out; }
 	rc = 0;
 out:
-	free(base); free(in); free(tg); free(win); free(un);
+	free(base); free(in); free(tg); free(win); free(un); free(wat);
 	tr_free(m); ids_close(&d);
 	return rc;
 }
@@ -1181,7 +1254,7 @@ int ch_seal_checked(const char *dir, int need, int spot, int *taken) { return se
 static int seal(const char *dir, int need, int spot, int *taken) {
 	ch_config c; ch_ids d = {0};
 	uint64_t height; unsigned char parent[32];
-	if (ch_load_config(dir, &c) || ch_tip(dir, &height, parent) || ids_open(dir, &d)) { ids_close(&d); return -1; }
+	if (ch_load_config(dir, &c) || ch_tip(dir, &height, parent) || ids_open(dir, c.p.stripe, &d)) { ids_close(&d); return -1; }
 	double diff;
 	if (next_difficulty(dir, &c, height, &diff)) { ids_close(&d); return -1; }
 	void *blob = NULL; size_t blen = 0; int eos = 0;
@@ -1547,13 +1620,15 @@ int ch_check(const char *dir, const char *round, const char *delta, unsigned cha
 	int at_ = -1;
 	for (int i = 0; i < n; i++) if (!memcmp(cm[i], commit, 32)) at_ = i;
 	if (at_ < 0) { fprintf(stderr, "check: that delta is not in the round\n"); goto out; }
-	if (!(m = load_tip(dir, NULL, NULL, NULL)) || ids_open(dir, &d)) goto out;
+	if (!(m = load_tip(dir, NULL, NULL, NULL)) || ids_open(dir, c.p.stripe, &d)) goto out;
 	int T = tr_cfg(m)->ctx, nu = job_size(m, &c.p), moe = c.p.experts > 0;
 	if (nu < 1 || !(un = malloc((size_t)nu * sizeof *un))) goto out;
 	ch_dhead h; const char *why;
 	if (!(dl = read_delta(delta, commit, parent, m, &c.p, height + 1, un, &nu, &h, NULL, &why))) { fprintf(stderr, "check: the delta: %s\n", why); goto out; }
 	at = malloc((size_t)c.p.eval_windows * sizeof *at);
 	if (!at || pick_windows(seed, &d, c.p.shards, c.p.stripe, sh, n, T, c.p.eval_windows, at)) goto out;
+	int need = ids_need(&d, at, c.p.eval_windows);   /* a copy that holds stripes: the ones these windows read */
+	if (need) { rc = need > 0 ? 2 : -1; goto out; }
 	apply(m, moe, un, nu, tr_params(m), NULL, dl);
 	double l = eval_loss(m, &d, at, c.p.eval_windows, T);
 	if (l < 0) goto out;
@@ -1648,11 +1723,15 @@ static int model_at(const char *dir, const ch_config *c, uint64_t h, unsigned ch
 	return 0;
 }
 
-/* data and genesis: the text a trainer trains on is the chain's, and so is block 0 */
+/* data and genesis: the text a trainer trains on is the chain's, and so is block 0. A copy
+ * that holds stripes checks its index here (and each stripe against it when read), and
+ * genesis.mlf2 only when it has one: a tab that joins from a tip never needs it */
 static int check_genesis(const char *dir, const ch_config *c, const ch_ids *d) {
 	unsigned char dh[32], gh[32];
-	if (data_hash(&d->h, NULL, d, c->p.stripe, dh)) return -1;
-	if (memcmp(dh, c->data, 32)) { fprintf(stderr, "verify: ids.bin is not the data this chain was made on\n"); return -1; }
+	char gp[PATHN];
+	if (data_hash(&d->h, NULL, d, c->p.stripe, dh, NULL)) return -1;
+	if (memcmp(dh, c->data, 32)) { fprintf(stderr, "verify: %s is not the data this chain was made on\n", d->part ? "ids.idx" : "ids.bin"); return -1; }
+	if (d->part && (pj(gp, dir, "genesis.mlf2") || access(gp, F_OK) != 0)) return 0;
 	if (genesis_hash(dir, &c->p, dh, gh) || memcmp(gh, c->genesis, 32)) { fprintf(stderr, "verify: genesis.mlf2 or chain.cfg changed\n"); return -1; }
 	return 0;
 }
@@ -1676,7 +1755,8 @@ static int walk(const char *dir, int mode, int full, const char *model) {
 	if (mode == VERIFY && ch_tip(dir, &tip_h, tip_hash)) return -1;
 	if (from_tip ? ch_tip(dir, &h, prev) : 0) return -1;
 	if (!from_tip || full) {   /* from genesis, or re-running losses: the data is needed, and checked */
-		if (ids_open(dir, &d) || check_genesis(dir, &c, &d)) goto out;
+		if (ids_open(dir, c.p.stripe, &d) || check_genesis(dir, &c, &d)) goto out;
+		if (d.part && (mode != JOIN || full)) { fprintf(stderr, "chain: this copy holds stripes of the data, and a replay needs it whole (ids.bin)\n"); goto out; }
 		if (!from_tip) memcpy(prev, c.genesis, 32);
 	}
 	if (mode == JOIN) { if (pj(mp, dir, model) || !(m = tr_load(mp, NULL, NULL, NULL))) goto out; }
@@ -1813,15 +1893,53 @@ int ch_start(const char *dir) {
 	ch_config c; ch_ids d = {0};
 	char path[PATHN], gp[PATHN];
 	if (pj(path, dir, "tip") || access(path, F_OK) == 0) return 0;
-	if (ch_load_config(dir, &c) || ids_open(dir, &d)) { ids_close(&d); return -1; }
-	int bad = check_genesis(dir, &c, &d);
+	if (ch_load_config(dir, &c) || ids_open(dir, c.p.stripe, &d)) { ids_close(&d); return -1; }
+	int bad = check_genesis(dir, &c, &d), striped = d.part;
 	ids_close(&d);
 	if (bad || pj(gp, dir, "genesis.mlf2") || pj(path, dir, "tip.mlf2")) return -1;
+	if (striped && access(gp, F_OK) != 0) return 0;   /* the data's index alone: no tip until one is joined */
 	size_t len;
 	unsigned char *b = slurp_hash(gp, &len, NULL);
 	part pt = { b, len };
 	int rc = !b || write_hashed(path, &pt, 1, NULL) || write_tip(dir, 0, c.genesis) ? -1 : 0;
 	free(b);
+	return rc;
+}
+
+/* ids.idx for a chain made before there was one (init writes it): the head and every stripe's
+ * hash, worked out from ids.bin and kept only when they hash to the chain's data. One there
+ * already is checked against chain.cfg and made again when it is not the chain's */
+int ch_index(const char *dir) {
+	ch_config c; ch_ids d = {0};
+	char path[PATHN], bin[PATHN];
+	unsigned char dh[32], *hs = NULL;
+	int rc = -1;
+	if (ch_load_config(dir, &c) || pj(path, dir, "ids.idx") || pj(bin, dir, "ids.bin")) return -1;
+	if (access(path, F_OK) == 0 && access(bin, F_OK) == 0) {   /* the index alone is opened when ids.bin is not there */
+		ch_ids x = {0};
+		int fd = open(path, O_RDONLY);
+		if (fd >= 0) {
+			x.fd = fd; x.open = 1; x.part = 1; x.stripe = c.p.stripe;
+			struct stat st;
+			int good = fstat(fd, &st) == 0 && !pread_all(fd, &x.h, sizeof x.h, 0) && !memcmp(x.h.magic, "HKID", 4) &&
+			           x.h.n < (1ull << 50) && (uint64_t)st.st_size == sizeof x.h + (x.h.n + (uint64_t)c.p.stripe - 1) / (uint64_t)c.p.stripe * 32 &&
+			           !data_hash(&x.h, NULL, &x, c.p.stripe, dh, NULL) && !memcmp(dh, c.data, 32);
+			close(fd);
+			if (good) return 0;
+		}
+		fprintf(stderr, "chain: ids.idx is not this chain's data: made again from ids.bin\n");
+	}
+	if (ids_open(dir, c.p.stripe, &d)) return -1;
+	if (d.part) { ids_close(&d); return 0; }   /* a tab's copy: its index came checked */
+	uint64_t k = (d.h.n + (uint64_t)c.p.stripe - 1) / (uint64_t)c.p.stripe;
+	if ((hs = malloc(k * 32 + 1)) && !data_hash(&d.h, NULL, &d, c.p.stripe, dh, hs)) {
+		if (memcmp(dh, c.data, 32)) fprintf(stderr, "chain: ids.bin is not the data this chain was made on\n");
+		else {
+			part ps[2] = { { &d.h, sizeof d.h }, { hs, k * 32 } };
+			rc = write_hashed(path, ps, 2, NULL);
+		}
+	}
+	free(hs); ids_close(&d);
 	return rc;
 }
 

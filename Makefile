@@ -26,7 +26,7 @@ B := build
 # its files at the commit, and make 3.81 counts a stamp from the same second as not newer
 STAMP := $(B)/hako-path
 ifneq ($(shell cat $(STAMP) 2>/dev/null),$(abspath $(HAKO)))
-  $(shell mkdir -p $(B); rm -f spel web/spel.wasm $(B)/test_chain $(B)/test_net; echo '$(abspath $(HAKO))' > $(STAMP))
+  $(shell mkdir -p $(B); rm -f spel web/spel.wasm web/spel-mt.wasm $(B)/test_chain $(B)/test_net; echo '$(abspath $(HAKO))' > $(STAMP))
 endif
 
 # no -ffast-math: training checks the loss for NaN, and fast-math may assume there is none
@@ -71,7 +71,8 @@ cross-check:
 	echo "cross-check: compiles for arm64 and x86_64"
 
 # the page's trainer: the same C for wasm32-wasip1, from wasi-sdk (hako-studio's
-# `make toolchain` fetches it to the same place). Single thread, SIMD on.
+# `make toolchain` fetches it to the same place). Single thread, SIMD on; spel-mt.wasm below
+# is the same with threads.
 WASI_VER  ?= 33.0
 WASI_DIR  ?= $(HOME)/.hako/toolchains/wasi-sdk-$(WASI_VER)-$(shell uname -m)-macos
 CC_WASM   ?= $(WASI_DIR)/bin/clang
@@ -83,8 +84,16 @@ WASMSRC   := web/spel.c web/gpu_web.c src/chain.c src/sha256.c src/ed25519.c $(f
 web/spel.wasm: $(WASMSRC) $(HDR)
 	@[ -x "$(CC_WASM)" ] || { echo "no wasi-sdk at $(WASI_DIR): see hako-studio's make toolchain, or make CC_WASM=... WASI_DIR=..."; exit 1; }
 	$(CC_WASM) $(WASMSRC) $(WASMFLAGS) -DHAKM_GPU -Wall -Wextra -o $@
-wasm: web/spel.wasm
-test-web: spel web/spel.wasm
+# with threads (wasm32-wasip1-threads): a job and a check on every core, where the page is
+# cross-origin isolated (deploy/spelaeum.caddy's headers), its threads in web/thread.js. The
+# memory is shared, so its size at the start and its most are fixed: wasi.js MT_PAGES
+WASMMTFLAGS := $(subst wasm32-wasip1 ,wasm32-wasip1-threads ,$(WASMFLAGS)) -pthread \
+               -Wl,--import-memory,--export-memory,--shared-memory,--initial-memory=16777216,--max-memory=2147483648
+web/spel-mt.wasm: $(WASMSRC) $(HDR)
+	@[ -x "$(CC_WASM)" ] || { echo "no wasi-sdk at $(WASI_DIR): see hako-studio's make toolchain, or make CC_WASM=... WASI_DIR=..."; exit 1; }
+	$(CC_WASM) $(WASMSRC) $(WASMMTFLAGS) -DHAKM_GPU -Wall -Wextra -o $@
+wasm: web/spel.wasm web/spel-mt.wasm
+test-web: spel web/spel.wasm web/spel-mt.wasm
 	@[ -x $(HAKO)/hakm-train ] || $(MAKE) -C $(HAKO) hakm-train
 	@command -v node >/dev/null || { echo "test-web: needs node"; exit 1; }
 	@HAKO=$(HAKO) sh web/test.sh
@@ -112,6 +121,6 @@ test-deploy:
 	@sh tests/test_deploy.sh
 
 clean:
-	rm -rf spel $(B) web/spel.wasm
+	rm -rf spel $(B) web/spel.wasm web/spel-mt.wasm
 
 .PHONY: test werror-check gpu-check cross-check clean wasm test-web test-gpu-web pinned pin apart-test test-deploy

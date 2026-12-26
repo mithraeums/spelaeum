@@ -2,6 +2,7 @@
 spel
 build/
 web/spel.wasm
+web/spel-mt.wasm
 *.o
 *.dSYM/
 

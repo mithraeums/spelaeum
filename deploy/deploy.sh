@@ -86,7 +86,7 @@ else stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT; fi
 # stamp in a fresh stage, takes it for an engine switch and removes web/spel.wasm (12-10)
 mkdir -p "$stage/page" "$stage/hako"
 cp -R "$here/Makefile" "$here/cli" "$here/src" "$here/deploy" "$stage/"
-cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/page/"
+cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/thread.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/spel-mt.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/page/"
 cp -R "$hako/src" "$hako/include" "$hako/cli" "$hako/Makefile" "$stage/hako/"
 rm -f "$stage"/src/*.o "$stage"/hako/src/*.o
 [ "${1:-deploy}" = stage ] && exit 0

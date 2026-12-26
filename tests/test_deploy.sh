@@ -10,7 +10,7 @@ trap 'rm -rf "$d"' EXIT
 sh "$here/deploy/deploy.sh" stage "$d/s" >/dev/null
 (cd "$d/s" && make spel HAKO=hako >/dev/null)    # the box's build, as deploy.sh runs it
 [ -x "$d/s/spel" ] || { echo "test_deploy: the stage built no spel"; exit 1; }
-for f in index.html worker.js trainer.js wasi.js gpu.js spel.wasm manifest.json; do
+for f in index.html worker.js trainer.js wasi.js thread.js gpu.js spel.wasm spel-mt.wasm manifest.json; do
 	[ -s "$d/s/page/$f" ] || { echo "test_deploy: page/$f is gone after the box's build"; exit 1; }
 done
 echo "test_deploy: the stage builds and keeps the page"

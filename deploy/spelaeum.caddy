@@ -3,10 +3,14 @@
 # Caddy keeps no access log: no IPs at rest.
 spelaeum.mithraeum.studio {
 	header -Server
-	@page path / /index.html /worker.js /trainer.js /wasi.js /gpu.js /spel.wasm /icon.svg /og.png /apple-touch-icon.png /manifest.json /icon-192.png /icon-512.png
+	@page path / /index.html /worker.js /trainer.js /wasi.js /thread.js /gpu.js /spel.wasm /spel-mt.wasm /icon.svg /og.png /apple-touch-icon.png /manifest.json /icon-192.png /icon-512.png
 	handle @page {
 		root * /var/www/spelaeum
 		header Cache-Control "no-cache"
+		# cross-origin isolated: the page gets a shared memory, so a job trains on every core
+		# (spel-mt.wasm); what it fetches from elsewhere (the mirror) comes by CORS, which this allows
+		header Cross-Origin-Opener-Policy "same-origin"
+		header Cross-Origin-Embedder-Policy "require-corp"
 		file_server
 	}
 	handle {

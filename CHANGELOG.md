@@ -2,6 +2,30 @@
 
 All notable changes to Spelaeum (`spel`).
 
+## [v0.0.5] - 2026-12-26
+
+### fixed
+- **a tab that comes back mid-round goes on with the next job**: after a reload, a phone or an iPad taking the page's memory back, or with a second tab on the same key, a tab trained job 1 again, had it refused ("already has a delta on that shard") and sat out the round, though three more jobs would fit. the page now keeps what its key has in the round (`spel-round` in the browser's storage: the jobs in, the last one's time, and a job a tab has under way, renewed each step), hands it to the trainer as it starts and between tabs as it changes, and the trainer passes over those jobs. a refusal for a job that is in counts as in, and the round goes on. in WebKit on a local chain, a tab reloaded after its first job finished the one under way and went on to the next, and two tabs of one browser split a round's four jobs between them, none refused
+- `make test-web`: a tab that comes back with no record finds its first job in and goes on, and with one passes over the jobs in and a job another tab has under way. it fails on the trainer before it
+- **a delta the coordinator gives no answer to goes again until the round closes**: a 502 from the box's proxy while a deploy restarted `spel serve`, or no answer at all, was taken for a refusal: the page threw the job away and sat out the round, and `spel train --url` gave up the same way. both now send it again every 10 s (`SPEL_RESEND` sets it in the terminal, and the README says so) until an answer comes or the round closes. a refusal, and the coordinator's own 503 for a round that cannot take it (full, closed, its disk), stay final; busy is worth another try. in the terminal, through a proxy that failed the first send, the delta went again and was taken
+- `spel train --url` counts a job that is in already as in and goes on with the next, as the page does: started again in the same round, it trained job 1 again and stopped there
+- `test_net` sends to a stand-in coordinator: a 502, then busy, then taken; a full round, sent once; a job in already; nobody there, until the round closes. `make test-web` fails the page's first two sends, and the delta goes again and is taken; it fails on the trainer before it, and test_net needs `net_send`, which the code before it lacks
+- `test_net` leaves nothing in `build/`: the chains of its per-address and rule 3 parts stayed, four folders a run, 230 of them (229 MB, in iCloud) by 12-25. it checks so at its end, and fails on the test before it
+
+### changed
+- a tab's first visit fetches 64 MB, not 539: the model, the data's index (`ids.idx`, 0.8 MB on the first chain) and then only the stripes its job reads, about 280 of 16 KB, by byte range from the mirror or else the coordinator, each checked against the index as it is read. measured on the first chain's own model and data against a local `spel serve`. a tab that joins past block 0 fetches no genesis either, and one whose earlier visit kept `ids.bin` goes on using it
+- a job and a check in a tab run on every core where the page is cross-origin isolated: `web/spel-mt.wasm` is the same C built with threads (wasm32-wasip1-threads), over a shared memory, its threads in workers (`web/thread.js`) started before the run. a cold job on the first chain's model took 164 s on four threads in node on this Mac, from 547 on one, in the same 654 MB. where threads cannot start (no workers in a worker, no room for the shared memory) the tab says why and keeps to one thread
+- the box sends the page cross-origin isolated (`Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`), which a shared memory needs. what the page fetches from the mirror comes by CORS, which that allows
+- `engine.pin` names engine v0.0.18, whose threads in a wasm build ask the clock every 32768th turn of a wait, not every 64th. each ask is a call out to the page, and WebKit keeps what it leaves until the thread ends: on v0.0.13 a Safari tab on four threads went from 0.64 GB to 3.1 over a job on the first chain's model, and now holds 0.64 GB from start to end, as fast as before. the deltas are the same byte for byte
+
+### added
+- `ids.idx`: the data's head and a sha256 for each stripe, which hash to `chain.cfg`'s data. `spel init` writes it, and `spel serve`, `relay` and `mirror` make it for a chain from before it, kept only when it hashes to the chain's data. `spel mirror` lays it out and `deploy/after.sh` uploads it with the next block
+- `spel serve` answers byte ranges on every file it serves (206, and 416 past the end)
+- in a copy that holds stripes, `spel train` and `spel check` name the ones they lack on stdout (`need K ...`) and exit 3 before any work; the page fetches them and runs again. a replay from genesis still wants `ids.bin` whole and says so
+- `make test-web` trains a job on four threads twice (the same delta each time, and one thread's but for a rounding: the engine adds up a norm weight's gradient a thread's rows at a time), checks a round on four threads (the native seal's loss to the bit), and starts a tab with no room for the shared memory. the page test checks the box's headers
+- `make test-web` counts the clock reads of a job on four threads, and fails on engine v0.0.13: 215,773 reads, 255 to 3,092 in five runs now
+- `make test-web` counts a late tab's bytes up to its first job, and checks a mirror that ignores ranges and a coordinator with no index. it fails on v0.0.4, which took the data and genesis whole (118 of 118 KB of the data, 730 KB in all; now 30 and 490)
+
 ## [v0.0.4] - 2026-12-20
 
 ### fixed

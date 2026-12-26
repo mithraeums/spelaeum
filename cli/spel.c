@@ -226,6 +226,7 @@ int main(int argc, char **argv) {
 		if (!url) {
 			int r = ch_train_job(dir, trainer, &key, job, hex);
 			if (r < 0) return 1;
+			if (r == 2) return 3;   /* a copy that holds stripes: "need K ..." printed */
 			if (r == 0) printf("%s\n", hex);
 			return 0;
 		}
@@ -240,11 +241,14 @@ int main(int argc, char **argv) {
 			time_t t0 = time(NULL);
 			if (ch_train(dir, trainer, &key, hex)) return 1;
 			long long took = (long long)(time(NULL) - t0);
-			int sent = !net_submit(url, dir, hex);
+			/* sent again while the coordinator gives no answer, until the round closes; in already
+			   (sent before this trainer started again) goes on with the next job, as a sent one */
+			int s = net_send(url, dir, hex, (long long)t0 + (t.seal - t.now)), sent = s >= 0;
 			if (!sent) {   /* too late for the round, or refused: the next one may take it */
 				fprintf(stderr, "train: the coordinator did not take %.16s\n", hex);
 				if (!loop) return 1;
-			} else printf("%s\n", hex);
+			} else if (s == 1) fprintf(stderr, "train: this key's job 1 was in already\n");
+			else printf("%s\n", hex);
 			/* more jobs on the same block, each on its own shard, while one more fits before the round
 			 * closes (the last one's time and a quarter, and half a minute to send it) */
 			for (int j = 1; sent && j < jobs; j++) {
@@ -253,10 +257,12 @@ int main(int argc, char **argv) {
 				t.seal = n2.seal; t.now = n2.now;
 				t0 = time(NULL);
 				int r = ch_train_job(dir, trainer, &key, j, hex);
-				if (r < 0) return 1;
+				if (r < 0 || r == 2) return 1;   /* 2 only for a copy that holds stripes, and this one syncs whole */
 				if (r == 1) continue;
 				took = (long long)(time(NULL) - t0);
-				if (net_submit(url, dir, hex)) { fprintf(stderr, "train: the coordinator did not take %.16s\n", hex); break; }
+				int s2 = net_send(url, dir, hex, (long long)t0 + (t.seal - t.now));
+				if (s2 < 0) { fprintf(stderr, "train: the coordinator did not take %.16s\n", hex); break; }
+				if (s2 == 1) { fprintf(stderr, "train: this key's job %d was in already\n", j + 1); continue; }
 				printf("%s\n", hex);
 				fflush(stdout);
 			}

@@ -69,7 +69,8 @@ static int send_all(int fd, const void *b, size_t n) {
 static void answer(int fd, int code, const char *type, const void *body, size_t len) {
 	char h[256];
 	const char *msg = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 404 ? "Not Found" :
-	                  code == 302 ? "Found" : code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : code == 429 ? "Too Many Requests" : "Service Unavailable";
+	                  code == 302 ? "Found" : code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large" : code == 416 ? "Range Not Satisfiable" :
+	                  code == 429 ? "Too Many Requests" : "Service Unavailable";
 	int k = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nAccess-Control-Allow-Origin: *\r\n"
 	                 "Access-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", code, msg, type, len);
 	if (send_all(fd, h, (size_t)k) == 0 && len) send_all(fd, body, len);
@@ -87,16 +88,28 @@ static void to_page(int fd, const char *path) {
 	send_all(fd, h, (size_t)k);
 }
 
-static void send_file(int fd, const char *path, const char *type) {
+/* the file, or bytes lo to hi of it when lo >= 0 (Range: bytes=lo-hi, one range: a page
+ * fetching one stripe of ids.bin, as it does from a static mirror) */
+static void send_file(int fd, const char *path, const char *type, long long lo, long long hi) {
 	int f = open(path, O_RDONLY);
 	struct stat st;
 	if (f < 0 || fstat(f, &st) != 0 || !S_ISREG(st.st_mode)) { if (f >= 0) close(f); say(fd, 404, "not here\n"); return; }
-	char h[256], buf[65536];
-	int k = snprintf(h, sizeof h, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\nAccess-Control-Allow-Origin: *\r\n"
-	                 "Cache-Control: no-store\r\nConnection: close\r\n\r\n", type, (long long)st.st_size);
+	long long size = (long long)st.st_size, left = size;
+	char h[320], buf[65536], cr[96] = "";
+	if (lo >= 0) {
+		if (hi >= size) hi = size - 1;
+		if (lo > hi || lseek(f, (off_t)lo, SEEK_SET) != (off_t)lo) { close(f); say(fd, 416, "not in the file\n"); return; }
+		left = hi - lo + 1;
+		snprintf(cr, sizeof cr, "Content-Range: bytes %lld-%lld/%lld\r\n", lo, hi, size);
+	}
+	int k = snprintf(h, sizeof h, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sAccess-Control-Allow-Origin: *\r\n"
+	                 "Cache-Control: no-store\r\nConnection: close\r\n\r\n", lo >= 0 ? "206 Partial Content" : "200 OK", type, left, cr);
 	if (send_all(fd, h, (size_t)k) == 0) {
 		ssize_t r;
-		while ((r = read(f, buf, sizeof buf)) > 0) if (send_all(fd, buf, (size_t)r)) break;
+		while (left > 0 && (r = read(f, buf, left < (long long)sizeof buf ? (size_t)left : sizeof buf)) > 0) {
+			if (send_all(fd, buf, (size_t)r)) break;
+			left -= r;
+		}
 	}
 	close(f);
 }
@@ -104,7 +117,7 @@ static void send_file(int fd, const char *path, const char *type) {
 /* the files a trainer may fetch, by exact name: nothing else in the directory leaves it
  * (pending deltas above all), and no path is ever built from what a client sent */
 static const char *served(const char *path) {
-	static const char *whole[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin", "tip.mlf2", "round" };
+	static const char *whole[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin", "ids.idx", "tip.mlf2", "round" };
 	static char blk[32];
 	if (path[0] != '/') return NULL;
 	for (size_t i = 0; i < sizeof whole / sizeof *whole; i++) if (!strcmp(path + 1, whole[i])) return whole[i];
@@ -269,7 +282,7 @@ static void pass_get(int fd, const srv *v, const char *remote) {
 	snprintf(name, sizeof name, "pending/.get-%ld", (long)getpid());
 	if (pj(path, v->dir, name)) { say(fd, 503, "path too long\n"); return; }
 	if (fetch(v->upstream, remote, v->dir, name, 1)) { say(fd, 404, "not here\n"); return; }
-	send_file(fd, path, "application/octet-stream");
+	send_file(fd, path, "application/octet-stream", -1, -1);
 	remove(path);
 }
 
@@ -394,7 +407,7 @@ static void round_delta(int fd, const char *dir, const char *path) {
 	round_free(&r);
 	snprintf(name, sizeof name, "pending/%.64s.dlt", path + 9);
 	if (at < 0 || pj(fp, dir, name)) { say(fd, 404, "not here\n"); return; }
-	send_file(fd, fp, "application/octet-stream");
+	send_file(fd, fp, "application/octet-stream", -1, -1);
 }
 /* POST /verdict: one ch_verdict, from a checker, for a delta of the round not its own */
 static void take_verdict(int fd, const char *dir, const char *body, size_t have, long long len) {
@@ -454,12 +467,21 @@ static void handle(int fd, const srv *v, long long seal, const char *peer) {
 	if (sscanf(h, "%7s %159s", method, path) != 2) { say(fd, 400, "not a request\n"); return; }
 	char *q = strchr(path, '?');
 	if (q) *q = 0;
-	long long len = -1;
+	long long len = -1, rlo = -1, rhi = -1;   /* rlo, rhi: a Range of one span, bytes=rlo-rhi */
 	int page = 0;   /* a browser asking for a page */
 	char addr[64];
 	snprintf(addr, sizeof addr, "%s", peer);
 	for (char *l = strstr(h, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
 		if (!strncasecmp(l + 2, "content-length:", 15)) len = atoll(l + 17);
+		else if (!strncasecmp(l + 2, "range:", 6)) {   /* one span or none: any other form gets the whole file */
+			char r[64] = "";
+			char *e = strstr(l + 2, "\r\n");
+			size_t k = e ? (size_t)(e - l - 8) : strlen(l + 8);
+			long long a, b;
+			int used = 0;
+			if (k < sizeof r) { memcpy(r, l + 8, k); r[k] = 0; }
+			if (sscanf(r, " bytes=%lld-%lld%n", &a, &b, &used) == 2 && !r[used] && a >= 0 && b >= a) { rlo = a; rhi = b; }
+		}
 		else if (!strncasecmp(l + 2, "accept:", 7)) {
 			char *e = strstr(l + 2, "\r\n");
 			size_t k = e ? (size_t)(e - l - 2) : strlen(l + 2);
@@ -565,7 +587,7 @@ static void handle(int fd, const srv *v, long long seal, const char *peer) {
 	char fp[PATHN];
 	if (!name && page) { to_page(fd, path); return; }
 	if (!name || pj(fp, dir, name)) { say(fd, 404, "not here\n"); return; }
-	send_file(fd, fp, "application/octet-stream");
+	send_file(fd, fp, "application/octet-stream", rlo, rhi);
 }
 
 /* the --after program for the block just sealed, in the background: its pid, or 0 */
@@ -618,6 +640,7 @@ int net_serve_checked(const char *dir, const char *bind_addr, int port, int roun
 	if (round_s < 1 || port < 1 || port > 65535) { fprintf(stderr, "serve: a round of at least 1 second, a port 1-65535\n"); return -1; }
 	if (files && !url_ok(files)) { fprintf(stderr, "serve: --files names the mirror trainers fetch from: http:// or https://, without spaces\n"); return -1; }
 	if (after && access(after, X_OK) != 0) { fprintf(stderr, "serve: --after %s is not a program this can run\n", after); return -1; }
+	if (ch_index(dir)) fprintf(stderr, "serve: no ids.idx, so tabs take the data whole\n");   /* a chain made before it */
 	int ls = listen_on(bind_addr, port);
 	if (ls < 0) return -1;
 	srv v = { dir, files, after, NULL, round_s, cx->need, cx->spot, cx->window > 0 ? cx->window : NET_CHECK_WINDOW, cx->per_addr };
@@ -685,6 +708,7 @@ int net_relay(const char *url, const char *dir, const char *bind_addr, int port,
 	if (port < 1 || port > 65535) { fprintf(stderr, "relay: a port 1-65535\n"); return -1; }
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST) { perror(dir); return -1; }
 	if (relay_sync(url, dir)) { fprintf(stderr, "relay: could not bring %s up to %s\n", dir, url); return -1; }
+	if (ch_index(dir)) fprintf(stderr, "relay: no ids.idx, so tabs take the data whole\n");
 	int ls = listen_on(bind_addr, port);
 	if (ls < 0) return -1;
 	fprintf(stderr, "relay: %s on %s:%d for %s, checked every %d s\n", dir, bind_addr ? bind_addr : "127.0.0.1", port, url, NET_RELAY_POLL);
@@ -930,18 +954,41 @@ int net_check(const char *url, const char *dir, const ch_key *key) {
 }
 
 int net_submit(const char *url, const char *dir, const char *hex) {
-	char u[640], path[PATHN], name[96], data[PATHN + 8];
+	char u[640], path[PATHN], name[96], data[PATHN + 8], hp[PATHN], bp[PATHN];
 	if (!url_ok(url) || strlen(hex) != 64) return -1;
 	snprintf(name, sizeof name, "pending/%s.dlt", hex);
-	if (pj(path, dir, name)) return -1;
+	if (pj(path, dir, name) || pj(hp, dir, "submit.head") || pj(bp, dir, "submit.answer")) return -1;
 	snprintf(data, sizeof data, "@%s", path);
 	join_url(u, sizeof u, url, "submit");
-	/* no Expect: curl would wait a second for a 100 this coordinator never sends */
-	char *argv[] = { "curl", "--fail-with-body", "-sS", "--connect-timeout", "20", "-H", "Expect:", "-H", "Content-Type: application/octet-stream",
-	                 "--data-binary", data, "-o", "/dev/stderr", u, NULL };
-	if (run(argv) != 0) return -1;
-	remove(path);
-	return 0;
+	/* no Expect: curl would wait a second for a 100 this coordinator never sends. The status from
+	   the headers and the answer from its file, as a 502 from the box's proxy and a refusal from the
+	   coordinator both made curl --fail-with-body exit 22 */
+	char *argv[] = { "curl", "-sS", "--connect-timeout", "20", "-H", "Expect:", "-H", "Content-Type: application/octet-stream",
+	                 "--data-binary", data, "-D", hp, "-o", bp, u, NULL };
+	int got = run(argv) == 0, code = 0;
+	char line[256], said[512] = "";
+	FILE *f = got ? fopen(hp, "r") : NULL;
+	while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "HTTP/", 5)) sscanf(line, "%*s %d", &code);   /* the last status line */
+	if (f) fclose(f);
+	if (got && (f = fopen(bp, "r"))) { size_t k = fread(said, 1, sizeof said - 1, f); said[k] = 0; fclose(f); }
+	remove(hp); remove(bp);
+	if (said[0]) fprintf(stderr, "%s%s", said, said[strlen(said) - 1] == '\n' ? "" : "\n");
+	if (code >= 200 && code < 300) { remove(path); return 0; }
+	if (code == 400 && strstr(said, "already has a delta on that shard")) return 1;
+	if (!got || code < 200 || (code >= 500 && (code != 503 || !strncmp(said, "busy", 4)))) return -2;
+	return -1;
+}
+
+int net_send(const char *url, const char *dir, const char *hex, long long until) {
+	const char *e = getenv("SPEL_RESEND");
+	int every = e && atoi(e) > 0 ? atoi(e) : NET_RESEND;
+	for (;;) {
+		int r = net_submit(url, dir, hex);
+		if (r != -2) return r;
+		if ((long long)time(NULL) + every > until) { fprintf(stderr, "net: no answer from the coordinator before the round closed\n"); return -1; }
+		fprintf(stderr, "net: no answer from the coordinator: the delta goes again in %d s\n", every);
+		sleep((unsigned)every);
+	}
 }
 
 /* ── a mirror ───────────────────────────────────────────────────────────── */
@@ -967,8 +1014,9 @@ int net_mirror(const char *dir, const char *out, uint64_t every, FILE *added) {
 	if (ch_tip(dir, &height, hash)) return -1;
 	if (every < 1) every = 1;
 	if ((mkdir(out, 0755) != 0 && errno != EEXIST) || pj(b, out, "blocks") || (mkdir(b, 0755) != 0 && errno != EEXIST)) { perror(out); return -1; }
-	static const char *fixed[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin" };
-	for (int i = 0; i < 4; i++) {
+	static const char *fixed[] = { "chain.cfg", "genesis.mlf2", "genesis.opt", "ids.bin", "ids.idx" };
+	if (ch_index(dir)) fprintf(stderr, "mirror: no ids.idx, so tabs take the data whole\n");   /* a chain made before it */
+	for (int i = 0; i < 5; i++) {
 		if (pj(a, dir, fixed[i]) || pj(b, out, fixed[i])) return -1;
 		if (access(a, F_OK) != 0 || access(b, F_OK) == 0) continue;   /* a chain may have no genesis.opt */
 		if (copy_to(a, b)) { fprintf(stderr, "mirror: could not copy %s\n", fixed[i]); return -1; }

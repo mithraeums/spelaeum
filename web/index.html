@@ -223,7 +223,7 @@ td{padding:8px 14px 8px 0;border-bottom:1px solid var(--seam)} td.n,th.n{text-al
       </dl>
       <div class="meter"><i class="fill"></i></div>
       <div class="row"><label><input type="checkbox" id="gpu" checked> use the GPU when this browser has one</label></div>
-      <p class="note">Every job is the same 30 steps; one that misses the round is not taken, so a slow device may sit some out, and a fast one trains more jobs in the same round, up to four, each on its own part of the data. Closing the tab stops it; what was already sent stays sent. The first start fetches the data and the model, about 540 MB, which this browser keeps, so a later visit fetches about 60 MB to catch up; a phone may not have the memory for it yet.</p>
+      <p class="note">Every job is the same 30 steps; one that misses the round is not taken, so a slow device may sit some out, and a fast one trains more jobs in the same round, up to four, each on its own part of the data. Closing the tab stops it; what was already sent stays sent. The first start fetches the model and an index of the data, about 60 MB, and each job only the part of the data it trains on, about 5 MB; a later visit fetches about 60 MB to catch up. A phone may not have the memory for it yet.</p>
       <div class="row"><button class="btn" type="button" id="save-key">save your key</button><label class="btn" style="padding:10px 16px">use a key<input type="file" id="load-key" hidden></label></div>
       <p class="note">Your key is your credit: a text file, the same as <code>~/.spel/key</code> for the spel CLI, so the work this tab does can follow you to a terminal.</p>
       <div class="cta"><button class="btn" type="button" data-con>Open the console</button></div>
@@ -391,6 +391,11 @@ function store(k,v){try{if(v===undefined)return localStorage.getItem(k);localSto
 function hexOf(b){return Array.from(b,function(x){return x.toString(16).padStart(2,'0')}).join('')}
 // the key: a 32-byte seed kept in this browser, the same text as spel's ~/.spel/key
 function seed(){if(SEED)return SEED;var s=store('spel-seed');if(!/^[0-9a-f]{64}$/.test(s||'')){s=hexOf(crypto.getRandomValues(new Uint8Array(32)));store('spel-seed',s)}return SEED=s}
+// what this key has in the round (trainer.js, know()), kept so a page that comes back goes on with the next
+// job, and passed between tabs as it changes; a tab's name for its jobs under way, the same across a reload
+function roundKept(){try{return JSON.parse(store('spel-round')||'null')}catch(e){return null}}
+function tabName(){var t='';try{t=sessionStorage.getItem('spel-tab')||'';if(!t){t=hexOf(crypto.getRandomValues(new Uint8Array(6)));sessionStorage.setItem('spel-tab',t)}}catch(e){}return t}
+addEventListener('storage',function(e){if(e.key==='spel-round'&&worker)worker.postMessage({round:roundKept()})});
 var NAME=/^[A-Za-z0-9._-]{1,31}$/;
 (function(){var n=store('spel-name');if(!NAME.test(n||'')){n='tab-'+hexOf(crypto.getRandomValues(new Uint8Array(3)));store('spel-name',n)}$('name').value=n})();
 $('name').addEventListener('change',function(){var n=$('name').value.trim();if(NAME.test(n))store('spel-name',n);else $('name').value=store('spel-name')||''});
@@ -506,7 +511,7 @@ function settle(d){   /* the round before this one: what its block made of this 
   last={passed:d.passed||0,merged:d.merged||0,refused:d.refused||0};
 }
 function onEvent(ev,d){
-  if(ev==='device'){var g=d&&typeof d==='object'?d.name:d;$('dev').textContent=g?'this browser, on its GPU ('+g+')':'this browser, on its CPU'}
+  if(ev==='device'){var g=d&&typeof d==='object'?d.name:d;$('dev').textContent=g?'this browser, on its GPU ('+g+')':'this browser, on its CPU'+(d&&d.threads>1?', '+d.threads+' threads':'')}
   else if(ev==='key'){$('key').textContent=d.slice(0,16)+'…';$('key').title=d}
   else if(ev==='fetch'){log('fetch',d.name+(d.from==='cache'?' from this browser':' from the '+d.from));if(d.from!=='cache'&&!/\.blk$/.test(d.name))say('fetching '+d.name+', once')}
   else if(ev==='job'){blk=d.height+1;step=0;loss=null;var jn=d.job?' · job '+(d.job+1)+' of up to '+d.jobs:'';log('job','block '+blk+jn);say('block '+blk+jn+' · training')}
@@ -519,12 +524,14 @@ function onEvent(ev,d){
       if(step===steps||step%10===0)log('train','step '+step+' of '+steps+' · loss '+loss.toFixed(4))}})}
   else if(ev==='sent'){nr++;var lr=rows[rows.length-1];
     if(lr&&lr.blk===d.height+1){lr.n++;lr[1]=lr.n+' jobs sent, waiting for the seal'}else{lr=['block '+(d.height+1),'sent, waiting for the seal','·'];lr.blk=d.height+1;lr.n=1;rows.push(lr)}log('sent','delta '+d.hex.slice(0,12)+'… · the coordinator took it');say('block '+(d.height+1)+' · sent, waiting for the round to close')}
+  else if(ev==='had'){log('in','job '+(d.job+1)+' of block '+(d.height+1)+' was in already, sent before this page came back or from another tab');say('block '+(d.height+1)+' · job '+(d.job+1)+' was in already, on to the next')}
+  else if(ev==='round'){store('spel-round',JSON.stringify(d))}
   else if(ev==='refused'){if(!d.job)rows.push(['block '+(d.height+1),'not taken: '+d.said,'–']);log('refused',d.said);say('block '+(d.height+1)+' · not taken: '+d.said)}
   else if(ev==='checked'){log('checked','a delta of this round, its loss signed with your key and taken')}
   else if(ev==='credit'){settle(d);ops=d.ops||0;nm=d.merged||0;store('spel-credit',[seed(),ops,last.passed,last.merged,last.refused].join(' '))}
   else if(ev==='error'){log('error',d);say('trying again in 30 s: '+d)}
   else if(ev==='log'){String(d).split('\n').forEach(function(l){   /* the trainer's notes worth seeing: a GPU's whole error, storage, waits */
-    if(/gpu|GPU|While |failed|could not|waiting for the mirror|kept in this browser|leftover|taking the heads|did not do/.test(l))log('note',l.trim())})}
+    if(/gpu|GPU|While |failed|could not|waiting for the mirror|kept in this browser|leftover|taking the heads|did not do|one thread|no answer/.test(l))log('note',l.trim())})}
   draw();
 }
 function toggle(){
@@ -535,12 +542,12 @@ function toggle(){
   worker=new Worker('worker.js',{type:'module'});
   worker.onmessage=function(e){onEvent(e.data.event,e.data.data)};
   worker.onerror=function(e){log('error',e.message||'the trainer stopped')};
-  worker.postMessage({go:{url:location.origin,name:n,seed:seed(),gpu:$('gpu').checked}});
+  worker.postMessage({go:{url:location.origin,name:n,seed:seed(),gpu:$('gpu').checked,round:roundKept(),tab:tabName()}});
   timer=1;bar.classList.add('on');con.classList.add('on');btn.textContent=$('c-go').textContent='Stop';upFrom=Date.now();
   log('start',n);say('starting');if(!$('con').hidden)keepAwake();run($('con').hidden?'bar':'con');
   keepStore();
 }
-// ask the browser to keep this device's copy of the text and model (540 MB) instead of clearing it
+// ask the browser to keep this device's copy (the data's index, the blocks, the optimizer) instead of clearing it
 // when space runs low; asked on start, the click a browser wants to see first, once a visit
 var storeAsked=false;
 function keepStore(){

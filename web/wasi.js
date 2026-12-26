@@ -6,11 +6,38 @@
 // browser's own storage (OPFS, workers only), read and written in place, so the
 // data (421 MB) never sits in memory, which a phone's tab has no room for.
 // No network, no clock beyond Date, no other files. Runs in a page, a worker or node.
+// spel-mt.wasm, the same C built with threads, runs over a shared memory with its threads
+// in workers of their own (thread.js), started before the run: run() sees which it was given.
 
 const OK = 0, BADF = 8, EXIST = 20, INVAL = 28, ISDIR = 31, NOENT = 44, NOSYS = 52, NOTDIR = 54, NOTEMPTY = 55;
 const DIR = 3, REG = 4, CHR = 2;
 const ROOT = '/c';
 const PIECE = 4 << 20;   // the bytes a write to a disk file hands the browser at a time
+// spel-mt.wasm's memory, in 64 KB pages: the Makefile's --initial-memory and --max-memory
+export const MT_PAGES = { initial: 256, maximum: 32768 };
+
+// a thread for each but the run's own, every one instantiated before the run starts: a thread
+// asked for once the C runs could not start, as the run's thread does not give the event loop
+// back until it ends. spawn hands the next one a thread id and the C's start argument. clocks:
+// where each counts its clock reads.
+async function threads(module, memory, n, clocks) {
+	const node = typeof globalThis.Worker === 'undefined';
+	const Worker = node ? (await import('node:worker_threads')).Worker : globalThis.Worker;
+	const url = new URL('./thread.js', import.meta.url), ws = [];
+	try {
+		for (let i = 0; i < n; i++) ws.push(node ? new Worker(url) : new Worker(url, { type: 'module' }));
+		await Promise.all(ws.map((w) => new Promise((ok, no) => {
+			const said = (d) => d && d.ready ? ok() : no(new Error(`a thread did not start: ${d && d.error}`));
+			if (node) { w.once('message', said); w.once('error', no); } else { w.onmessage = (e) => said(e.data); w.onerror = (e) => no(new Error(e.message || 'a thread did not start')); }
+			w.postMessage({ module, memory, clocks });
+		})));
+	} catch (e) { for (const w of ws) w.terminate(); throw e; }
+	let next = 0;
+	return {
+		spawn(arg) { if (next >= ws.length) return -6; ws[next].postMessage({ tid: next + 1, arg }); return ++next; },   // -6: EAGAIN
+		end() { for (const w of ws) w.terminate(); },
+	};
+}
 
 export class Fs {
 	// spare: a disk file (a sync access handle) a path takes when the C makes it, so what it
@@ -66,12 +93,19 @@ import { gpuImports } from './gpu.js';
 // tap, when given, sees stderr as it is written: a job's steps while the job runs
 export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = null, tap = null) {
 	let mem = null, out = '', err = '';
+	// the run's clock reads, its threads' too: a thread that waits for work must not ask the
+	// clock over and over, since in WebKit each read leaves garbage it keeps until it ends
+	let clocks = new Int32Array(1);
+	// a threaded build runs over a shared memory, which a browser hands no TextDecoder, getRandomValues
+	// or file handle: what goes between it and those is copied (slice) first
+	const mt = WebAssembly.Module.imports(module).some((i) => i.module === 'wasi' && i.name === 'thread-spawn');
 	const dec = new TextDecoder(), enc = new TextEncoder();
 	const fds = new Map();   // fd -> { path, dir, pos, append }
 	fds.set(3, { path: '', dir: true, pos: 0 });
 	let nextFd = 4;
 	const view = () => new DataView(mem.buffer), u8 = () => new Uint8Array(mem.buffer);
-	const str = (p, n) => dec.decode(u8().subarray(p, p + n));
+	const own = (b) => mt ? b.slice() : b;
+	const str = (p, n) => dec.decode(own(u8().subarray(p, p + n)));
 	const argv = ['spel', ...args].map((a) => enc.encode(a + '\0'));
 	const envv = Object.entries(env).map(([k, v]) => enc.encode(`${k}=${v}\0`));
 	const resolve = (fd, p, n) => {
@@ -100,9 +134,9 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 			envv.forEach((a, i) => { v.setUint32(ptrs + 4 * i, buf, true); u8().set(a, buf); buf += a.length; });
 			return OK;
 		},
-		clock_time_get(id, prec, t) { view().setBigUint64(t, BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6)), true); return OK; },
+		clock_time_get(id, prec, t) { Atomics.add(clocks, 0, 1); view().setBigUint64(t, BigInt(Math.round((id === 0 ? Date.now() : performance.now()) * 1e6)), true); return OK; },
 		clock_res_get(id, r) { view().setBigUint64(r, 1000n, true); return OK; },
-		random_get(p, n) { crypto.getRandomValues(u8().subarray(p, p + n)); return OK; },
+		random_get(p, n) { const b = new Uint8Array(n); crypto.getRandomValues(b); u8().set(b, p); return OK; },
 		proc_exit(code) { throw new Exit(code); },
 		sched_yield() { return OK; },
 		fd_prestat_get(fd, p) {
@@ -129,14 +163,14 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 			for (let i = 0; i < n; i++) {
 				const p = v.getUint32(iovs + 8 * i, true), l = v.getUint32(iovs + 8 * i + 4, true);
 				const b = u8().subarray(p, p + l);
-				if (fd === 1) out += dec.decode(b);
-				else if (fd === 2) { const t = dec.decode(b); err += t; if (tap) tap(t); }
+				if (fd === 1) out += dec.decode(own(b));
+				else if (fd === 2) { const t = dec.decode(own(b)); err += t; if (tap) tap(t); }
 				else {
 					if (!d || d.dir) return BADF;
 					const f = fs.files.get(d.path);
 					if (d.append) d.pos = f.size;
 					const end = d.pos + l;
-					if (f.disk) for (let o = 0; o < l; o += PIECE) f.disk.write(b.subarray(o, o + PIECE), { at: d.pos + o });   // a piece at a time: the browser may copy what it is handed
+					if (f.disk) for (let o = 0; o < l; o += PIECE) f.disk.write(own(b.subarray(o, o + PIECE)), { at: d.pos + o });   // a piece at a time: the browser may copy what it is handed
 					else {
 						if (end > f.data.length) { const g = new Uint8Array(Math.max(end, f.data.length * 2, 4096)); g.set(f.data.subarray(0, f.size)); f.data = g; }
 						f.data.set(b, d.pos);
@@ -284,7 +318,10 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 		for (let i = 0; i < n; i++) {
 			const p = v.getUint32(iovs + 8 * i, true), l = v.getUint32(iovs + 8 * i + 4, true);
 			const k = Math.max(0, Math.min(l, f.size - pos));
-			if (f.disk) { if (k) f.disk.read(u8().subarray(p, p + k), { at: pos }); }   /* straight into the C's memory */
+			if (f.disk) {   /* straight into the C's memory, or by way of a copy when that is shared */
+				if (k && !mt) f.disk.read(u8().subarray(p, p + k), { at: pos });
+				else for (let o = 0; o < k; o += PIECE) { const c = new Uint8Array(Math.min(PIECE, k - o)); f.disk.read(c, { at: pos + o }); u8().set(c, p + o); }
+			}
 			else u8().set(f.data.subarray(pos, pos + k), p);
 			pos += k; total += k;
 			if (k < l) break;
@@ -295,14 +332,24 @@ export async function run(module, fs, args, env = { HAKM_THREADS: '1' }, gpu = n
 	}
 	const g = gpuImports(gpu, () => mem);
 	const imports = { wasi_snapshot_preview1: new Proxy(wasi, { get: (t, k) => t[k] || (() => NOSYS) }), gpu: g };
-	const inst = await WebAssembly.instantiate(module, imports);
-	mem = inst.exports.memory;
+	let pool = null;
+	if (mt) {
+		mem = new WebAssembly.Memory({ ...MT_PAGES, shared: true });
+		clocks = new Int32Array(new SharedArrayBuffer(4));
+		pool = await threads(module, mem, Math.max(0, (Number(env.HAKM_THREADS) || 1) - 1), clocks);
+		imports.env = { memory: mem };
+		imports.wasi = { 'thread-spawn': (arg) => pool.spawn(arg) };
+	}
 	let code = 0;
-	try {   /* with a device the C waits on reads (JSPI), so it runs as a promise */
-		if (gpu) await WebAssembly.promising(inst.exports._start)();
-		else inst.exports._start();
-	} catch (e) { if (e instanceof Exit) code = e.code; else { err += String(e && e.stack || e); code = 134; } }
+	try {
+		const inst = await WebAssembly.instantiate(module, imports);
+		mem = inst.exports.memory;
+		try {   /* with a device the C waits on reads (JSPI), so it runs as a promise */
+			if (gpu) await WebAssembly.promising(inst.exports._start)();
+			else inst.exports._start();
+		} catch (e) { if (e instanceof Exit) code = e.code; else { err += String(e && e.stack || e); code = 134; } }
+	} finally { if (pool) pool.end(); }
 	g.done();
 	if (gpu && gpu.failed) err += `gpu: ${gpu.failed}\n`;
-	return { code, out, err };
+	return { code, out, err, clocks: clocks[0] };
 }

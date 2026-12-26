@@ -50,6 +50,7 @@ run && r=0 || r=$?
 ck "Hugging Face up again: the next run goes through" '[ "$r" = 0 ]'
 ck "  and sends the block it could not before" 'grep -qx "$blk" "$B/sent" 2>/dev/null'
 ck "  and a snapshot, the model and its tip" 'grep -qx tip "$B/sent" 2>/dev/null && grep -qx tip.mlf2 "$B/sent"'
+ck "  and the data's index, which tabs fetch in place of the data" 'grep -qx ids.idx "$B/sent" 2>/dev/null'
 ck "  the sent block left as an empty name" '[ -e "$B/mirror/$blk" ] && [ ! -s "$B/mirror/$blk" ]'
 ck "  the mirror's height is 1" '[ "$(cat "$B/cave/mirrored" 2>/dev/null)" = 1 ]'
 

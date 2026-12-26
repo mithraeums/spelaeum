@@ -142,6 +142,7 @@ int main(int argc, char **argv) {
 	}
 	if (!strcmp(cmd, "train") && (argc == 5 || argc == 6)) {   /* JOB: which of the key's jobs on this block (0) */
 		int r = seed_of(argv[4], &k) ? -1 : ch_train_job(argv[2], argv[3], &k, argc == 6 ? atoi(argv[5]) : 0, hx);
+		if (r == 2) return 3;   /* "need K ..." on stdout: the page fetches those stripes and asks again */
 		if (r < 0) return 1;
 		printf("%s\n", r ? "-" : hx);   /* -: that job's shard was an earlier job's, nothing trained */
 		return 0;
@@ -150,7 +151,8 @@ int main(int argc, char **argv) {
 		unsigned char parent[32];
 		ch_verdict v;
 		if (seed_of(argv[5], &k)) return 2;
-		if (ch_check(argv[2], argv[3], argv[4], parent, &v)) return 1;
+		int r = ch_check(argv[2], argv[3], argv[4], parent, &v);
+		if (r) return r == 2 ? 3 : 1;   /* 3: stripes to fetch, as train */
 		ch_verdict_sign(&k, parent, &v);
 		const unsigned char *b = (const unsigned char *)&v;
 		for (size_t i = 0; i < sizeof v; i++) printf("%02x", b[i]);

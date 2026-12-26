@@ -16,6 +16,9 @@
  *   genesis.mlf2     block 0, a model hakm-train wrote
  *   ids.bin          the training tokens, encoded once with the genesis tokenizer; the
  *                    data's hash is over its stripes' hashes, so one stripe checks alone
+ *   ids.idx          the bytes that hash is over: ids.bin's head, then each stripe's sha256.
+ *                    A tab's copy holds it in place of ids.bin, and the stripes it fetched
+ *                    in ids/K (stripe K, its tokens), each checked against it when read
  *   blocks/NNNNNN.blk      a head part (the head, the contributions, an expert chain's
  *                          units), then the floats; the block's hash is the head part's,
  *                          and the head names the floats' hash (body) and the hash of
@@ -186,7 +189,9 @@ float ch_lr(const ch_config *c, uint64_t height);
  * and its hex to commit_hex. */
 int ch_train(const char *dir, const char *trainer, const ch_key *key, char commit_hex[65]);
 /* The same for job `job` (0 to CH_JOBS - 1) of this key on this block: 0 when it wrote one,
- * 1 when that job's shard is an earlier job's (nothing to train), -1 on an error. */
+ * 1 when that job's shard is an earlier job's (nothing to train), 2 when a copy that holds
+ * stripes lacks some the job reads (printed on stdout, "need K K ...", before any work),
+ * -1 on an error. */
 int ch_train_job(const char *dir, const char *trainer, const ch_key *key, int job, char commit_hex[65]);
 /* Close the round: check every pending delta, write the block, move the tip.
  * Prints what happened. 0 on success, 1 when nothing was pending. */
@@ -213,8 +218,12 @@ int ch_put_heads(const char *dir, const unsigned char *buf, size_t len, uint64_t
  * much it freed unless quiet. */
 int ch_prune(const char *dir, uint64_t keep, int quiet);
 /* A new copy's tip at genesis: its data and genesis checked, tip.mlf2 = genesis.mlf2.
- * Nothing done when it has a tip. */
+ * Nothing done when it has a tip. A copy with ids.idx and no genesis.mlf2 has its index
+ * checked and no tip: it joins one. */
 int ch_start(const char *dir);
+/* ids.idx for a chain made before it (from ids.bin, kept only when it is the chain's data),
+ * or one there checked and made again when it is not. Serve and mirror run it. */
+int ch_index(const char *dir);
 /* Take a delta file a trainer sent: checked against the tip like the seal checks one,
  * one a trainer a round, then moved into pending/ under its hash. 0 and its hex, or
  * -1 and why. The file is left where it was when refused. */
@@ -248,7 +257,8 @@ typedef struct {
 int ch_close(const char *dir);
 /* Check one delta of a round on DIR's tip, its parent: the round's seed and shards
  * worked out here, the delta checked as the seal checks it, then its loss on the
- * round's windows into v (commit and loss; sign it with ch_verdict_sign). */
+ * round's windows into v (commit and loss; sign it with ch_verdict_sign). 0; 2 when a copy
+ * that holds stripes lacks some the windows read (printed as ch_train_job does); else -1. */
 int ch_check(const char *dir, const char *round, const char *delta, unsigned char parent[32], ch_verdict *v);
 void ch_verdict_sign(const ch_key *k, const unsigned char parent[32], ch_verdict *v);
 int ch_verdict_ok(const unsigned char parent[32], const ch_verdict *v);

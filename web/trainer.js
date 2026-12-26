@@ -7,6 +7,8 @@
 // Big files (the data, genesis, blocks, models) come from the mirror the coordinator
 // names, or `files` in its place ('' for none), and from the coordinator only when
 // the mirror lacks one; everything is checked by spel.wasm wherever it came from.
+// The data comes as its index (ids.idx) and then only the stripes a job or a check
+// reads, a byte range each (stripes()); whole only where neither side has an index.
 //
 //   const m = new Trainer({ url, module, name, seed, on: (event, data) => ... });
 //   await m.loop();   // until m.stop()
@@ -20,42 +22,133 @@ import { openGpu } from './gpu.js';
 
 const WHOLE = 8;   // NET_WHOLE: this many blocks behind or less, fetch them whole
 const MIRROR_WAIT = 90;   // NET_MIRROR_WAIT: seconds to wait for the mirror to reach the tip
+const RESEND = 10;   // NET_RESEND: seconds between sends of a delta the coordinator gave no answer to
+const CLAIM = 120;   // seconds a job another tab took stays its own without a word from it (it says one each step)
 export const JOBS = 4;   // CH_JOBS (src/chain.h): jobs one key may send a block, each on its own shard
 
 export class Trainer {
 	// gpu: train on the GPU when the browser has one (WebGPU and JSPI); false keeps to the CPU
-	constructor({ url, files, module, name, seed, on = () => {}, mirrorWait = MIRROR_WAIT, gpu = true, jobs = JOBS }) {
+	// threaded: spel-mt.wasm, which a job or a check on the CPU runs on `threads` threads (the
+	// cores, by default); it needs a shared memory, which a page has only when cross-origin isolated
+	// round: what this key had in a round, as an earlier visit or another tab left it (know()); tab: this
+	// tab's own name for its jobs under way in it, the same across a reload
+	constructor({ url, files, module, threaded = null, threads = 0, name, seed, on = () => {}, mirrorWait = MIRROR_WAIT, gpu = true, jobs = JOBS, round = null, tab = '', resend = RESEND }) {
 		this.url = url.replace(/\/+$/, '');
 		this.files = files;   // undefined: the coordinator's mirror
 		this.mirrorWait = mirrorWait;
 		this.jobs = Math.max(1, Math.min(JOBS, jobs));   // jobs a round at most (spel train --jobs)
 		this.fromFiles = 0; this.fromUrl = 0;
 		this.module = module; this.name = name; this.seed = seed; this.on = on;
+		this.threaded = threaded;
+		this.threads = Math.max(1, Math.min(16, threads || (globalThis.navigator && navigator.hardwareConcurrency) || 1));
 		this.fs = new Fs();
 		this.fs.dirs.add('pending'); this.fs.dirs.add('blocks');
 		this.stopped = false;
 		this.useGpu = gpu; this.gpu = undefined;   // undefined: not asked yet; null: none
+		this.round = null; this.tab = tab; this.claim = -1;
+		this.resend = resend;
+		this.know(round);
+	}
+	// what this key has in a round, kept by the page so that a tab that comes back (a reload, a phone that
+	// took the page's memory back) or a second tab on the same key goes on with the next job instead of
+	// training one that is in again: { pk, height, hash, done: [job...], took, doing: { job: [tab, ms] } }.
+	// A 'round' event says this tab's after each change; know() takes another tab's into it
+	know(r) {
+		if (!r || typeof r !== 'object' || typeof r.hash !== 'string' || !Array.isArray(r.done) || (this.pk && r.pk !== this.pk)) return;
+		const m = this.round;
+		if (!m || m.pk !== r.pk || r.height > m.height) {
+			this.round = { pk: r.pk, height: r.height, hash: r.hash, done: r.done.filter(Number.isInteger), took: Number(r.took) || 0, doing: { ...(r.doing || {}) } };
+			return;
+		}
+		if (r.hash !== m.hash) return;
+		for (const j of r.done) if (Number.isInteger(j) && !m.done.includes(j)) m.done.push(j);
+		m.took = m.took || Number(r.took) || 0;
+		for (const [j, d] of Object.entries(r.doing || {})) if (Array.isArray(d) && (!m.doing[j] || m.doing[j][1] < d[1])) m.doing[j] = d;
+	}
+	// job taken (at: under way here), done, or let go
+	mark(job, state) {
+		const m = this.round;
+		if (state === 'at') { m.doing[job] = [this.tab, Date.now()]; this.claim = job; }
+		else { delete m.doing[job]; this.claim = -1; if (state === 'done' && !m.done.includes(job)) m.done.push(job); }
+		this.on('round', m);
 	}
 	// the device a job trains on, opened once; its name, or null for the CPU
 	async device() {
 		if (this.gpu === undefined) {
 			this.gpu = this.useGpu ? await openGpu().catch(() => null) : null;
-			this.on('device', { name: this.gpu ? this.gpu.name : null });
+			this.on('device', { name: this.gpu ? this.gpu.name : null, threads: this.threaded ? this.threads : 1 });
 		}
 		return this.gpu && !this.gpu.failed ? this.gpu.name : null;
 	}
 	stop() { this.stopped = true; }
 
 	async spel(...args) {
-		const gpu = args[0] === 'train' && await this.device() ? this.gpu : null;   // only a job trains
-		this.onGpu = !!gpu;
-		// on the CPU a job trains its batch a sequence a pass: the same gradient in under half the memory
-		const env = { HAKM_THREADS: '1', SPEL_EVERY: '1', ...(gpu ? {} : { SPEL_MICRO: '1' }) };
-		const r = await run(this.module, this.fs, args, env, gpu, (t) => this.on('stderr', t));
-		if (r.err) this.on('log', r.err);
-		if (r.code) throw new Error(`spel ${args[0]} failed (${r.code}): ${r.err.trim().split('\n').pop() || ''}`);
-		return r.out.trim();
+		for (let tries = 0; ; tries++) {
+			const gpu = args[0] === 'train' && await this.device() ? this.gpu : null;   // only a job trains
+			this.onGpu = !!gpu;
+			// a job or a check on the CPU takes every thread there is; the rest is over in moments on one
+			const mt = !gpu && this.threaded && this.threads > 1 && (args[0] === 'train' || args[0] === 'check');
+			// on the CPU a job trains its batch a sequence a pass: the same gradient in under half the memory
+			const env = { HAKM_THREADS: String(mt ? this.threads : 1), SPEL_EVERY: '1', ...(gpu ? {} : { SPEL_MICRO: '1' }) };
+			const tap = (t) => {   // and the job under way, still this tab's, said again every half a minute
+				this.on('stderr', t);
+				const d = this.claim >= 0 && this.round && this.round.doing[this.claim];
+				if (d && Date.now() - d[1] > CLAIM * 250) { d[1] = Date.now(); this.on('round', this.round); }
+			};
+			let r;
+			if (mt) {
+				// threads that cannot start (a browser with no workers in a worker, or no room for the
+				// shared memory) leave the session on one thread, before any of the C has run
+				try { r = await run(this.threaded, this.fs, args, env, null, tap); }
+				catch (e) {
+					this.threaded = null;
+					this.on('log', `one thread from now on: ${e && e.message || e}`);
+					this.on('device', { name: null, threads: 1 });
+				}
+			}
+			if (!r) r = await run(this.module, this.fs, args, { ...env, HAKM_THREADS: '1' }, gpu, tap);
+			this.clocks = r.clocks;   // the last run's clock reads, its threads' too
+			// 3: this copy lacks stripes of the data the command reads, named on stdout before any work
+			const need = r.code === 3 && tries < 2 && /^need ([\d ]+)$/m.exec(r.out);
+			if (need) { await this.stripes(need[1].trim().split(' ').map(Number)); continue; }
+			if (r.err) this.on('log', r.err);
+			if (r.code) throw new Error(`spel ${args[0]} failed (${r.code}): ${r.err.trim().split('\n').pop() || ''}`);
+			if (args[0] === 'train' || args[0] === 'check') this.dropStripes();   // the next job reads other ones
+			return r.out.trim();
+		}
 	}
+	// stripes of the data by byte range, from the mirror (a static host that answers Range, as
+	// Hugging Face does) or else the coordinator; spel.wasm checks each against the index as it reads it
+	async stripes(ks) {
+		if (!this.idsN) {
+			this.stripeLen = Number(/^stripe (\d+)$/m.exec(new TextDecoder().decode(this.fs.read('chain.cfg')))[1]);
+			this.idsN = Number(new DataView(this.fs.read('ids.idx').slice(0, 16).buffer).getBigUint64(8, true));
+		}
+		let next = 0, bytes = 0, mirrored = 0;
+		const one = async () => {
+			for (let i; (i = next++) < ks.length;) {
+				const k = ks[i], first = k * this.stripeLen, len = Math.min(this.stripeLen, this.idsN - first) * 4;
+				const [b, m] = await this.range('ids.bin', 16 + first * 4, len);
+				this.fs.write(`ids/${k}`, b);
+				bytes += b.length; mirrored += m;
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(8, ks.length) }, one));
+		this.on('fetch', { name: 'stripes', count: ks.length, bytes, from: mirrored === ks.length ? 'mirror' : mirrored ? 'both' : 'coordinator' });
+	}
+	// bytes lo to lo + len - 1 of a file, a 206 of just that length: [the bytes, 1 when the mirror's]
+	async range(path, lo, len) {
+		for (const base of [this.mirror, this.url]) {
+			if (!base) continue;
+			try {
+				const r = await fetch(`${base}/${path}`, { cache: 'no-store', headers: { Range: `bytes=${lo}-${lo + len - 1}` } });
+				if (r.status === 206) { const b = new Uint8Array(await r.arrayBuffer()); if (b.length === len) return [b, base === this.mirror ? 1 : 0]; }
+				else if (r.body) r.body.cancel().catch(() => {});   // a host that sends the whole file for a range: not read
+			} catch {}
+		}
+		throw new Error(`${path}: bytes ${lo} to ${lo + len - 1} from neither the mirror nor the coordinator`);
+	}
+	dropStripes() { for (const k of [...this.fs.files.keys()]) if (k.startsWith('ids/')) this.fs.remove(k); }
 	async get(path, type = 'bytes', base = this.url) {
 		const r = await fetch(`${base}/${path}`, { cache: 'no-store' });
 		if (!r.ok) { const e = new Error(`${path}: ${r.status}`); e.status = r.status; throw e; }
@@ -66,7 +159,7 @@ export class Trainer {
 	// cache under the chain's genesis, so a second visit fetches only what is new; the C checks
 	// every one against the chain anyway, and a bad one is dropped (forget)
 	async getBig(mpath, path) {
-		const keep = this.cache && (path === 'ids.bin' || path === 'genesis.mlf2' || path === 'genesis.opt' || path.startsWith('blocks/'));
+		const keep = this.cache && Trainer.kept(path);
 		if (keep) {
 			try { const hit = await (await caches.open(this.cache)).match(`/${path}`); if (hit) { this.on('fetch', { name: path, from: 'cache' }); return new Uint8Array(await hit.arrayBuffer()); } } catch {}
 		}
@@ -89,7 +182,7 @@ export class Trainer {
 		}
 	}
 	// the files kept on disk: the ones that never change
-	static kept(path) { return path === 'ids.bin' || path === 'genesis.mlf2' || path === 'genesis.opt' || path.startsWith('blocks/'); }
+	static kept(path) { return path === 'ids.bin' || path === 'ids.idx' || path === 'genesis.mlf2' || path === 'genesis.opt' || path.startsWith('blocks/'); }
 	// a big file into the copy: on disk when this is a worker with OPFS, read in place and
 	// never held whole; in memory otherwise (a page, node, a browser without it)
 	async putBig(mpath, path) {
@@ -110,6 +203,12 @@ export class Trainer {
 			return;
 		}
 		this.fs.write(path, await this.getBig(mpath, path));
+	}
+	// a kept file this browser has on disk from an earlier visit, put in the copy: true when it was
+	async onDisk(path) {
+		if (!this.store) return false;
+		try { const h = await this.fromDisk(path); if (h) { this.fs.putDisk(path, h); return true; } } catch {}
+		return false;
 	}
 	// a file kept by an earlier visit, whole when its .ok names its size; null otherwise
 	async fromDisk(path, quiet = false) {
@@ -186,6 +285,7 @@ export class Trainer {
 			if (k) t[k] = k === 'hash' || k === 'files' || k === 'phase' ? v : Number(v);
 		}
 		if (!('height' in t) || !t.hash) throw new Error('not a coordinator');
+		t.at = Date.now();   // this clock's time for its now: the round closes (seal - now) s after
 		return t;
 	}
 	localTip() {
@@ -212,12 +312,17 @@ export class Trainer {
 			try { for (const k of await caches.keys()) if (k.startsWith('spelaeum-')) await caches.delete(k); } catch {}
 			this.cache = null;
 		}
-		for (const f of ['genesis.mlf2', 'ids.bin']) if (!this.fs.has(f)) await this.putBig(f, f);
+		/* the data whole when an earlier visit kept it on disk; else its index, when the mirror or the
+		   coordinator has one, and no genesis either unless the chain is at it (a copy joins the tip) */
+		const whole = this.fs.has('ids.bin') || await this.onDisk('ids.bin');
+		if (!whole && !this.fs.has('ids.idx')) { try { await this.putBig('ids.idx', 'ids.idx'); } catch (e) { if (e.status !== 404) throw e; } }
+		const striped = !whole && this.fs.has('ids.idx');
+		for (const f of striped ? (t.height ? [] : ['genesis.mlf2']) : ['genesis.mlf2', 'ids.bin']) if (!this.fs.has(f)) await this.putBig(f, f);
 		if (!this.fs.has('genesis.opt')) { try { await this.putBig('genesis.opt', 'genesis.opt'); } catch (e) { if (e.status !== 404) throw e; } }
 		try { await this.spel('start', '/c'); } catch (e) { await this.forget(); throw e; }
 		for (let tries = 0; ; tries++) {
 			if (tries) t = await this.tip();
-			let mine = this.localTip();
+			let mine = this.localTip() || { height: 0, hash: null };   // none: the index alone, a tip to join
 			if (mine.height > t.height) throw new Error('this copy is past the coordinator: not the same chain');
 			// a coordinator that says how far its mirror has got: wait a while for it
 			for (const until = Date.now() + this.mirrorWait * 1000; this.mirror && 'mirrored' in t && t.mirrored < t.height && mine.height < t.height && Date.now() < until;) {
@@ -225,7 +330,7 @@ export class Trainer {
 				await sleep(Math.min(5000, Math.max(1000, until - Date.now())));
 				try { t = await this.tip(); } catch {}
 			}
-			if (t.height - mine.height <= WHOLE) {
+			if (mine.hash && t.height - mine.height <= WHOLE) {
 				for (let h = mine.height + 1; h <= t.height; h++) await this.putBig(this.mirrorBlock(h), this.block(h));
 				try { await this.spel('advance', '/c'); return this.check(t); } catch { this.on('log', 'taking the heads and the model instead\n'); }
 			}
@@ -243,7 +348,7 @@ export class Trainer {
 						if (s < t.height) await this.spel('advance', '/c');
 						return this.check(t);
 					} catch { this.fs.remove('tip.new'); this.on('log', 'the mirror\'s snapshot did not do: taking the coordinator\'s\n'); }
-					mine = this.localTip();
+					mine = this.localTip() || { height: 0, hash: null };
 				}
 			}
 			await this.putHeads(mine.height + 1, t.height);
@@ -265,21 +370,28 @@ export class Trainer {
 
 	// a round: job 0 on the new block, then more on the same block, each on a shard of its own
 	// (CH_JOBS, src/chain.h), while one more fits before the round closes: the last one's time and
-	// a quarter, and half a minute to send it. A device that trains fast trains more of each round
+	// a quarter, and half a minute to send it. A device that trains fast trains more of each round.
+	// A job that is in already (the round's record, or the coordinator says so), or that another tab
+	// has under way, is passed over for the next
 	async trainOnce() {
-		const t = await this.sync();
-		let took = 0, sent = false;
+		const t = await this.sync(), pk = await this.publicKey(), m = this.round;
+		if (!m || m.pk !== pk || m.hash !== t.hash) this.round = { pk, height: t.height, hash: t.hash, done: [], took: 0, doing: {} };
+		let took = this.round.took;
 		for (let job = 0; job < this.jobs && !this.stopped; job++) {
+			const d = this.round.doing[job];
+			if (this.round.done.includes(job) || (d && d[0] !== this.tab && Date.now() - d[1] < CLAIM * 1000)) continue;
 			if (job) {
 				let now;
 				try { now = await this.tip(); } catch { break; }
 				if (now.height !== t.height || (now.seal || 0) - (now.now || 0) < took * 1.25 + 30) break;
 			}
+			this.mark(job, 'at');
 			const t0 = Date.now(), r = await this.trainJob(t, job);
-			if (r === 'skip') continue;
+			if (r === 'skip') { this.mark(job, 'done'); continue; }
 			took = (Date.now() - t0) / 1000;
-			sent = r === 'sent';
-			if (!sent) break;
+			if (r !== 'sent' && r !== 'had') { this.mark(job, 'free'); break; }
+			this.round.took = took;
+			this.mark(job, 'done');
 		}
 		return t;
 	}
@@ -301,18 +413,33 @@ export class Trainer {
 		await this.keepOpt();
 		if (hex === '-') return 'skip';
 		const path = `pending/${hex}.dlt`, body = this.fs.read(path);
-		const r = await fetch(`${this.url}/submit`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
-		const said = (await r.text()).trim();
+		/* sent again while the coordinator gives no answer (none at all, or a 5xx but its own 503s for a
+		   round that cannot take it: busy is worth another try), as while a deploy restarts it, until the
+		   round closes. Before, that was a refusal and the job was thrown away */
+		const until = (t.at || Date.now()) + Math.max(0, (t.seal || 0) - (t.now || 0)) * 1000;
+		let r = null, said = '';
+		for (;;) {
+			try {
+				r = await fetch(`${this.url}/submit`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body });
+				said = (await r.text()).trim();
+			} catch (e) { r = null; said = String(e && e.message || e); }
+			if (r && (r.status < 500 || (r.status === 503 && !/^busy/.test(said)))) break;
+			if (this.stopped || Date.now() + this.resend * 1000 > until) { if (!r) said = `no answer before the round closed (${said})`; break; }
+			this.on('log', `no answer from the coordinator (${r ? r.status : said}): the delta goes again in ${this.resend} s\n`);
+			await sleep(this.resend * 1000);
+		}
 		this.fs.remove(path);
-		this.on(r.ok ? 'sent' : 'refused', { height: t.height, job, hex, said });
-		return r.ok ? 'sent' : 'refused';
+		/* in already: this key sent that job before the page came back, or another tab did */
+		const ok = !!r && r.ok, had = !ok && !!r && /already has a delta on that shard/.test(said);
+		this.on(ok ? 'sent' : had ? 'had' : 'refused', { height: t.height, job, hex, said });
+		return ok ? 'sent' : had ? 'had' : 'refused';
 	}
 
 	// what earlier visits left: their blocks (a visit starts again from the mirror's snapshot, so
 	// they are not read again, and up to 8 whole ones were left each time) and other chains' folders.
 	// The data, genesis and this trainer's optimizer stay (another name's goes). A file another tab has open is left to that tab
 	async sweep() {
-		const kept = (n) => ['ids.bin', 'genesis.mlf2', 'genesis.opt', ...this.optNames()].some((k) => n === k || n === k + '.ok');
+		const kept = (n) => ['ids.bin', 'ids.idx', 'genesis.mlf2', 'genesis.opt', ...this.optNames()].some((k) => n === k || n === k + '.ok');
 		let freed = 0, n = 0;
 		try {
 			for await (const [name, h] of this.store.entries()) {

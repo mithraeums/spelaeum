@@ -28,9 +28,10 @@ caddy = open('deploy/spelaeum.caddy').read()
 asked = set()
 for m in re.finditer(r'''(?:href|src)="([^"#:?]+)"''', page): asked.add(m.group(1))
 asked |= set(re.findall(r'''new Worker\('([^']+)\'''', page))
-for js in ('worker.js', 'trainer.js'):
+for js in ('worker.js', 'trainer.js', 'wasi.js'):
 	src = open(f'{web}/{js}').read()
 	asked |= {m.lstrip('./') for m in re.findall(r'''from\s+'(\./[^']+)\'''', src)}
+	asked |= {m.lstrip('./') for m in re.findall(r'''new URL\('(\./[^']+)'\s*,\s*import\.meta\.url\)''', src)}
 	asked |= set(re.findall(r'''['"]([\w-]+\.wasm)['"]''', src))
 man = None
 try: man = json.load(open(f'{web}/manifest.json'))
@@ -48,6 +49,9 @@ built = set(re.findall(r'^web/([\w.-]+):', open('Makefile').read(), re.M))
 for f in sorted(asked):
 	ck(f'{f}: in web/, sent, installed, let through', (os.path.isfile(f'{web}/{f}') or f in built) and f in sent and f in inst and f in let)
 ck('deploy.sh sends what it installs, and Caddy lets through the same', sent == inst == let)
+page_block = re.search(r'handle @page \{(.*?)\n\t\}', caddy, re.S)
+ck('the page is sent cross-origin isolated, which a shared memory (spel-mt.wasm) needs',
+   bool(page_block) and 'Cross-Origin-Opener-Policy "same-origin"' in page_block.group(1) and 'Cross-Origin-Embedder-Policy "require-corp"' in page_block.group(1))
 
 ck('the page links its manifest', 'rel="manifest" href="manifest.json"' in page)
 if man:

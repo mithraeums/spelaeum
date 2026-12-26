@@ -68,6 +68,7 @@ int net_serve_checked(const char *dir, const char *bind_addr, int port, int roun
 #define NET_CHECKS 4         /* deltas one /checks answer hands a checker */
 #define NET_CHECK_WINDOW 60  /* seconds a closed round waits for its checks */
 #define NET_RELAY_POLL 5     /* seconds between a relay's looks at its coordinator */
+#define NET_RESEND 10        /* seconds between sends of a delta the coordinator gave no answer to (SPEL_RESEND) */
 #define NET_MIRROR_WAIT 90   /* seconds a trainer waits for the mirror to reach the tip before taking it from the
                                 coordinator; SPEL_MIRROR_WAIT overrides */
 
@@ -101,8 +102,15 @@ int net_sync(const char *url, const char *files, const char *dir, net_tip *t, in
  * parent), each loss signed and sent as a verdict. How many it sent, or -1. */
 #include "chain.h"
 int net_check(const char *url, const char *dir, const ch_key *key);
-/* Send pending/<hex>.dlt; removed here once the coordinator has it. */
+/* Send pending/<hex>.dlt, once; removed here once the coordinator has it. 0 taken, 1 in
+ * already (this key has a delta on that shard this round: sent before, by this copy or
+ * another), -1 refused, -2 no answer to go by: none came, or a 5xx other than the
+ * coordinator's own 503s for a round that cannot take it (busy is worth another try) */
 int net_submit(const char *url, const char *dir, const char *hex);
+/* net_submit, and again every NET_RESEND seconds while it gets no answer, as when a deploy
+ * restarts the coordinator, until `until` (time(NULL)'s clock: when the round closes). Its
+ * answer, or -1 for none before the round closed */
+int net_send(const char *url, const char *dir, const char *hex, long long until);
 /* Lay out (or bring up to date) the mirror of dir in out: every file it lacks, and
  * a new snapshot once the tip is every blocks past the one out has. Each path it
  * writes goes to added (NULL for none), one a line, for an uploader. Copies, never

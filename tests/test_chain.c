@@ -36,8 +36,9 @@ static const char *TEXT =
 static char DIRP[256];
 static void at(char *out, const char *name) { snprintf(out, 512, "%s/%s", DIRP, name); }
 
-static int count_suffix(const char *sub, const char *suffix) {
-	char p[512]; at(p, sub);
+static int count_abs(const char *p, const char *suffix);
+static int count_suffix(const char *sub, const char *suffix) { char p[512]; at(p, sub); return count_abs(p, suffix); }
+static int count_abs(const char *p, const char *suffix) {
 	DIR *d = opendir(p);
 	int n = 0;
 	struct dirent *e;
@@ -146,6 +147,36 @@ static void flip(const char *name, long off) {
 
 /* packed floats of nu units of one size, n floats in all, unpacked (malloc'd); NULL unless
    the bytes are exactly that */
+/* what a job prints on stdout (a copy that holds stripes names the ones it lacks), into OUT */
+static char OUT[1 << 16];
+static int train_out(const char *dir, const char *name, int job, char hex[65]) {
+	fflush(stdout);
+	int keep = dup(1);
+	FILE *t = tmpfile();
+	if (keep < 0 || !t) { if (keep >= 0) close(keep); if (t) fclose(t); return -9; }
+	dup2(fileno(t), 1);
+	int r = ch_train_job(dir, name, KEY(name), job, hex);
+	fflush(stdout);
+	dup2(keep, 1); close(keep);
+	rewind(t);
+	size_t n = fread(OUT, 1, sizeof OUT - 1, t);
+	OUT[n] = 0;
+	fclose(t);
+	return r;
+}
+/* stripe k of the owner's ids.bin into a copy's ids/k, as a page writes one it fetched;
+ * bad flips one byte of it */
+static void give_stripe(const char *cp, const unsigned char *ids, size_t idl, int stripe, long long k, int bad) {
+	size_t lo = 16 + (size_t)k * (size_t)stripe * 4, len = idl - lo < (size_t)stripe * 4 ? idl - lo : (size_t)stripe * 4;
+	char path[700];
+	snprintf(path, sizeof path, "%s/ids/%lld", cp, k);
+	FILE *f = fopen(path, "wb");
+	if (!f) return;
+	fwrite(ids + lo, 1, len, f);
+	if (bad) { fseek(f, (long)(len / 2), SEEK_SET); unsigned char x = ids[lo + len / 2] ^ 1; fwrite(&x, 1, 1, f); }
+	fclose(f);
+}
+
 static float *unpack_units(const unsigned char *p, size_t bytes, uint64_t n, int nu) {
 	size_t len = nu > 0 ? (size_t)n / (size_t)nu : 0;
 	if (!len || len * (size_t)nu != n || bytes != (size_t)nu * ch_q8_len(len)) return NULL;
@@ -660,6 +691,79 @@ int main(void) {
 		ck(ch_tip(DIRP, &h, tip) == 0, "the dense tip");
 		forge_units(tip, "expert", ch_shard(tip, PK("expert"), p.shards), whole, 2, np, 0.0f, 0);
 		ck(ch_seal(DIRP) == 1 && count_suffix("pending", ".bad") == 4, "a version 2 delta on a dense chain is set aside as bad");
+	}
+
+	/* a tab's copy: the data's index in place of the data and no genesis; it joins the tip
+	   from the heads and the model, then fetches the stripes a job names, each checked
+	   against the index when read, and trains what a whole copy trains, to the bit */
+	{
+		char sp[300], wp[300], dst[700], cmd[1000], c1[65] = "", c2[65] = "";
+		snprintf(sp, sizeof sp, "%s-stripes", DIRP); snprintf(wp, sizeof wp, "%s-whole", DIRP);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s' && mkdir -p '%s/blocks' '%s/pending' '%s/ids' && cp '%s/chain.cfg' '%s/ids.idx' '%s/'",
+		         sp, wp, sp, sp, sp, DIRP, DIRP, sp);
+		ck(system(cmd) == 0, "stripes: a copy with chain.cfg and ids.idx alone (init writes the index)");
+		snprintf(dst, sizeof dst, "%s/tip", sp);
+		ck(ch_start(sp) == 0 && access(dst, F_OK) != 0, "stripes: start checks the index alone, and no tip until one is joined");
+		size_t il = 0, idl = 0;
+		unsigned char *ix = slurp("ids.idx", &il), *ids = slurp("ids.bin", &idl);
+		snprintf(dst, sizeof dst, "%s/ids.idx", sp);
+		if (ix && il > 40) { ix[40] ^= 1; FILE *f = fopen(dst, "wb"); if (f) { fwrite(ix, 1, il, f); fclose(f); } }
+		ck(ch_start(sp) != 0, "stripes: an index that is not the chain's data is refused");
+		if (ix && il > 40) { ix[40] ^= 1; FILE *f = fopen(dst, "wb"); if (f) { fwrite(ix, 1, il, f); fclose(f); } }
+		uint64_t th = 0, jh = 0; unsigned char tt[32], jt[32];
+		unsigned char *heads = malloc(64 * 4096);
+		size_t hn = 0;
+		ck(ch_tip(DIRP, &th, tt) == 0 && th >= 1 && heads, "stripes: the owner's tip to join");
+		for (uint64_t b = 1; heads && b <= th; b++) {
+			unsigned char *x; size_t xl;
+			if (ch_head_part(DIRP, b, &x, &xl) == 0) { if (hn + xl <= 64 * 4096) { memcpy(heads + hn, x, xl); hn += xl; } free(x); }
+		}
+		uint64_t got = 0;
+		snprintf(dst, sizeof dst, "%s/tip.new", sp);
+		{ size_t ml; unsigned char *mb = slurp("tip.mlf2", &ml); FILE *f = mb ? fopen(dst, "wb") : NULL; if (f) { fwrite(mb, 1, ml, f); fclose(f); } free(mb); }
+		ck(heads && ch_put_heads(sp, heads, hn, 1, UINT64_MAX, &got) == 0 && got == th && ch_join(sp, "tip.new") == 0 &&
+		   ch_tip(sp, &jh, jt) == 0 && jh == th && !memcmp(jt, tt, 32), "stripes: it joins from the heads and the model, with no genesis.mlf2 and no ids.bin");
+		free(heads);
+		/* the job: the stripes it reads named first, nothing trained until they are all there */
+		int r = train_out(sp, "faye", 0, c1);
+		long long ks[4096]; int nk = 0, n_ = 0;
+		long long nst = idl > 16 ? (long long)((idl - 16) / 4 + 63) / 64 : 0;
+		if (!strncmp(OUT, "need", 4)) for (const char *q = OUT + 4; nk < 4096 && sscanf(q, " %lld%n", &ks[nk], &n_) == 1; q += n_) nk++;
+		int inside = nk > 0;
+		for (int i = 0; i < nk; i++) inside &= ks[i] >= 0 && ks[i] < nst && (!i || ks[i] > ks[i - 1]);
+		char pend[700];
+		snprintf(dst, sizeof dst, "%s/trainers/faye.opt", sp); snprintf(pend, sizeof pend, "%s/pending", sp);
+		ck(r == 2 && inside && nk < nst && access(dst, F_OK) != 0 && count_abs(pend, ".dlt") == 0,
+		   "stripes: a job names the stripes it reads, in order, some of the data's, and trains nothing yet");
+		for (int i = 0; i + 1 < nk; i++) give_stripe(sp, ids, idl, 64, ks[i], 0);
+		char want[64];
+		snprintf(want, sizeof want, "need %lld\n", nk ? ks[nk - 1] : -1LL);
+		r = train_out(sp, "faye", 0, c1);
+		ck(r == 2 && !strcmp(OUT, want), "stripes: given all but one, it names that one alone");
+		if (nk) give_stripe(sp, ids, idl, 64, ks[nk - 1], 1);
+		r = train_out(sp, "faye", 0, c1);
+		ck(r == 2 && !strcmp(OUT, want), "stripes: a stripe that is not the chain's is named again");
+		if (nk) give_stripe(sp, ids, idl, 64, ks[nk - 1], 0);
+		r = train_out(sp, "faye", 0, c1);
+		ck(r == 0 && strlen(c1) == 64, "stripes: with the stripes it named, it trains");
+		/* the same job on a whole copy, cold too (the tab's copy has no genesis.opt) */
+		snprintf(cmd, sizeof cmd, "cp -R '%s' '%s' && rm -f '%s/genesis.opt' '%s/trainers/faye.opt'", DIRP, wp, wp, wp);
+		ck(system(cmd) == 0 && ch_train_job(wp, "faye", KEY("faye"), 0, c2) == 0 && !strcmp(c1, c2),
+		   "stripes: its delta is a whole copy's, to the bit (the same commit)");
+		ck(ch_verify(sp, 0) != 0, "stripes: verify needs the data whole");
+		/* the index of a chain made before it: made from ids.bin, the same bytes init wrote */
+		size_t wl = 0;
+		snprintf(dst, sizeof dst, "%s/ids.idx", wp);
+		remove(dst);
+		unsigned char *w = ch_index(wp) == 0 ? slurp_abs(dst, &wl) : NULL;
+		ck(w && ix && wl == il && !memcmp(w, ix, il), "index: a chain without one gets it, the bytes init wrote");
+		free(w); w = NULL;
+		if (ix && il > 40) { ix[40] ^= 1; FILE *f = fopen(dst, "wb"); if (f) { fwrite(ix, 1, il, f); fclose(f); } ix[40] ^= 1; }
+		w = ch_index(wp) == 0 ? slurp_abs(dst, &wl) : NULL;
+		ck(w && ix && wl == il && !memcmp(w, ix, il), "index: one that is not the chain's data is made again");
+		free(w); free(ix); free(ids);
+		snprintf(cmd, sizeof cmd, "rm -rf '%s' '%s'", sp, wp);
+		if (system(cmd) != 0) fails++;
 	}
 
 	/* a copy started late: the heads and the model whole, no old delta; then one block whole */
