@@ -2,7 +2,7 @@
 
 All notable changes to Spelaeum (`spel`).
 
-## [v0.0.5] - 2026-12-26
+## [v0.0.5] - 2026-12-27
 
 ### fixed
 - **a tab that comes back mid-round goes on with the next job**: after a reload, a phone or an iPad taking the page's memory back, or with a second tab on the same key, a tab trained job 1 again, had it refused ("already has a delta on that shard") and sat out the round, though three more jobs would fit. the page now keeps what its key has in the round (`spel-round` in the browser's storage: the jobs in, the last one's time, and a job a tab has under way, renewed each step), hands it to the trainer as it starts and between tabs as it changes, and the trainer passes over those jobs. a refusal for a job that is in counts as in, and the round goes on. in WebKit on a local chain, a tab reloaded after its first job finished the one under way and went on to the next, and two tabs of one browser split a round's four jobs between them, none refused
@@ -11,6 +11,8 @@ All notable changes to Spelaeum (`spel`).
 - `spel train --url` counts a job that is in already as in and goes on with the next, as the page does: started again in the same round, it trained job 1 again and stopped there
 - `test_net` sends to a stand-in coordinator: a 502, then busy, then taken; a full round, sent once; a job in already; nobody there, until the round closes. `make test-web` fails the page's first two sends, and the delta goes again and is taken; it fails on the trainer before it, and test_net needs `net_send`, which the code before it lacks
 - `test_net` leaves nothing in `build/`: the chains of its per-address and rule 3 parts stayed, four folders a run, 230 of them (229 MB, in iCloud) by 12-25. it checks so at its end, and fails on the test before it
+- **a deploy's end waits for the coordinator**: its one look, 2 s after the restart, read 502 on 12-27 and called the deploy failed, where the coordinator, writing the data's index on its first start, answered at 4 s. it asks once a second for up to a minute (`WAIT`), and `./deploy.sh wait [URL]` does the same by hand. `make test-deploy` waits for a stand-in 4 s late and gives up on one that never comes; it fails on the one look
+- what a deploy sends carries none of macOS's metadata: its tar sent each file's extended attributes, which the box's tar warned about fifteen times a deploy, and `._` files for folders, and the chain sent 11-20 left three in the box's copy. `./deploy.sh stage DIR` also writes `DIR.tgz`, the bytes a deploy sends, and `make test-deploy` reads it for both; it fails on the tar before
 
 ### changed
 - a tab's first visit fetches 64 MB, not 539: the model, the data's index (`ids.idx`, 0.8 MB on the first chain) and then only the stripes its job reads, about 280 of 16 KB, by byte range from the mirror or else the coordinator, each checked against the index as it is read. measured on the first chain's own model and data against a local `spel serve`. a tab that joins past block 0 fetches no genesis either, and one whose earlier visit kept `ids.bin` goes on using it

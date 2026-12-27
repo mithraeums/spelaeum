@@ -11,7 +11,9 @@
 #                            else), asked for here and sent over ssh stdin only
 #   ./deploy.sh status       the service and its last log lines
 #   ./deploy.sh box          what the box has: cores, memory, disk
-#   ./deploy.sh stage DIR    what a deploy sends, into DIR, with no ssh (tests/test_deploy.sh)
+#   ./deploy.sh stage DIR    what a deploy sends, into DIR and as DIR.tgz, with no ssh (tests/test_deploy.sh)
+#   ./deploy.sh wait [URL]   what a deploy does at its end: asks URL/tip (the site's) once a second
+#                            until it answers, WAIT seconds at most (60)
 # KEY=path, HOST=user@host, CAVE=dir and REPO=org/name override the defaults. HAKO=path
 # deploys another engine than the pinned release, and says so.
 set -eu
@@ -24,10 +26,20 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 hako=${HAKO:-}
 on_box() { ssh -i "$KEY" -o IdentitiesOnly=yes "$HOST" "$@"; }
 need_key() { [ -r "$KEY" ] || { echo "no key at $KEY (KEY=path ./deploy.sh)"; exit 1; }; }
+# a tar for the box with none of macOS's metadata: its extended attributes went as LIBARCHIVE.xattr
+# headers the box's tar warned about (fifteen a deploy), and the chain sent 11-20 left ._ files
+pack() { COPYFILE_DISABLE=1 tar --no-xattrs "$@"; }
+# the site answers: a coordinator's first start can take seconds (12-27 it wrote the data's index
+# and answered at 4 s, where one look at 2 s called the deploy failed), so ask once a second
+answers() { i=0; until curl -fsS --max-time 10 -o /dev/null "$1/tip" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt "${WAIT:-60}" ] || return 1; sleep 1; done; }
 
 case "${1:-deploy}" in
 box) need_key; on_box 'nproc; free -m | sed -n 2p; df -h / | tail -1; uname -m; . /etc/os-release; echo "$PRETTY_NAME"'; exit ;;
 status) need_key; on_box "systemctl --no-pager status spelaeum | head -6; sudo journalctl -u spelaeum -n 30 --no-pager"; exit ;;
+wait)
+	u=${2:-https://$SITE}
+	answers "$u" && { echo "spelaeum: $u answers"; exit 0; }
+	echo "spelaeum: $u not answering after ${WAIT:-60} s"; exit 1 ;;
 hf)
 	need_key
 	stty -echo; printf 'Hugging Face token, write access to %s only (not shown): ' "$REPO"; read -r tok; stty echo; echo
@@ -52,7 +64,7 @@ chain)
 	on_box 'sudo test ! -e /var/lib/spelaeum/cave' || { echo "the box already has a chain: not touching it"; exit 1; }
 	echo 0 > "$CAVE/mirrored"
 	# the chain whole; the mirror's copies of the big files only as names, since they are on Hugging Face already
-	tar -C "$(dirname "$CAVE")" -cf - "$(basename "$CAVE")" | on_box 'set -e
+	pack -C "$(dirname "$CAVE")" -cf - "$(basename "$CAVE")" | on_box 'set -e
 sudo mkdir -p /var/lib/spelaeum && sudo tar -C /var/lib/spelaeum -xf -
 sudo mkdir -p /var/lib/spelaeum/mirror/blocks
 for f in chain.cfg genesis.mlf2 ids.bin tip tip.mlf2; do sudo touch /var/lib/spelaeum/mirror/$f; done
@@ -60,7 +72,7 @@ sudo chown -R spelaeum:spelaeum /var/lib/spelaeum'
 	echo "chain: on the box, $(du -sh "$CAVE" | cut -f1)"; exit ;;
 deploy) need_key ;;
 stage) [ $# = 2 ] || { echo "usage: $0 stage DIR"; exit 2; } ;;
-*) echo "usage: $0 [deploy | mirror | chain | hf | status | box | stage DIR]"; exit 2 ;;
+*) echo "usage: $0 [deploy | mirror | chain | hf | status | box | stage DIR | wait [URL]]"; exit 2 ;;
 esac
 
 # the engine is the release engine.pin names, never the checkout next door as it is (12-09:
@@ -89,8 +101,8 @@ cp -R "$here/Makefile" "$here/cli" "$here/src" "$here/deploy" "$stage/"
 cp "$here/web/index.html" "$here/web/worker.js" "$here/web/trainer.js" "$here/web/wasi.js" "$here/web/thread.js" "$here/web/gpu.js" "$here/web/spel.wasm" "$here/web/spel-mt.wasm" "$here/web/icon.svg" "$here/web/og.png" "$here/web/apple-touch-icon.png" "$here/web/manifest.json" "$here/web/icon-192.png" "$here/web/icon-512.png" "$stage/page/"
 cp -R "$hako/src" "$hako/include" "$hako/cli" "$hako/Makefile" "$stage/hako/"
 rm -f "$stage"/src/*.o "$stage"/hako/src/*.o
-[ "${1:-deploy}" = stage ] && exit 0
-tar -C "$stage" -czf - . | on_box 'rm -rf /tmp/spelaeum && mkdir -p /tmp/spelaeum && tar -C /tmp/spelaeum -xzf -'
+if [ "${1:-deploy}" = stage ]; then pack -C "$stage" -czf "$stage.tgz" .; exit 0; fi
+pack -C "$stage" -czf - . | on_box 'rm -rf /tmp/spelaeum && mkdir -p /tmp/spelaeum && tar -C /tmp/spelaeum -xzf -'
 on_box 'set -e
 cd /tmp/spelaeum
 command -v cc >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q build-essential; }
@@ -116,6 +128,5 @@ sudo systemctl daemon-reload
 if sudo test -f /var/lib/spelaeum/cave/chain.cfg; then sudo systemctl enable spelaeum >/dev/null 2>&1; sudo systemctl restart spelaeum; else echo "no chain on the box yet: ./deploy.sh chain, then deploy again"; fi
 sudo systemctl reload caddy
 cd / && rm -rf /tmp/spelaeum'
-sleep 2
-curl -fsS "https://$SITE/tip" >/dev/null && echo "spelaeum: live at https://$SITE" \
-	|| { echo "spelaeum: not answering yet (DNS for $SITE, or ./deploy.sh status)"; exit 1; }
+answers "https://$SITE" && echo "spelaeum: live at https://$SITE" \
+	|| { echo "spelaeum: not answering after ${WAIT:-60} s (DNS for $SITE, or ./deploy.sh status)"; exit 1; }
